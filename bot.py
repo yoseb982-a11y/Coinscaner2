@@ -237,6 +237,11 @@ def get_config():
         "rsi_min_4h_short": 22.0,    # 4H RSI < 22 → 과매도 제외
         "max_ema_drop_pct_A": 7.0,   # 1H 종가가 EMA20보다 % 이상 아래면 추격 매도 과다
         "max_ema_drop_pct_B": 9.0,
+        # 숏 20Lx 하향 이탈 거래량 배수 — 하락은 거래량 폭발 없이 흘러내리는 경우를 반영해 완화
+        "volr_min_A_short": 0.65,          # 트랙 A: 0.65배 이상 (기존 0.8)
+        "volr_min_B_short": 0.95,          # 트랙 B: 0.95배 이상 (기존 1.3)
+        "volr_sustain_1h_B_short": 0.7,    # 트랙 B 15m 이탈 시 1H 지속 거래량 0.7배 이상 (기존 0.9)
+        "volr_min_pullback_short": 0.7,    # 눌림목 숏(EMA20 저항 재하락) 거래량 0.7배 유지
     }
     return cfg
 
@@ -1239,7 +1244,8 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
 
 def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms, cfg):
     """하락(숏) 타점 판정 — Hyperliquid Perps(선물) 거래 가능 종목만 대상 (현물 전용 토큰 제외).
-    상위 추세 1D·4H 모두 EMA20<EMA50·종가<EMA50 하락 역배열,
+    핵심 전제는 4H 하락 추세(EMA20<EMA50·종가<EMA50) + 1H 하락 구조(종가<EMA20<EMA50)이며,
+    1D는 완연한 강세 정배열(종가>EMA20>EMA50)일 때만 역추세 숏으로 제외한다.
     진입 트리거는 1H·15m 확정 종가 기준 20Lx 하향 이탈 또는 EMA20 저항 재하락(눌림목 숏).
     숏 스퀴즈·과매도 안전 필터(RSI 바닥, 음수 펀딩비)는 롱보다 엄격하게 적용한다."""
     t15 = tfs.get("15m")
@@ -1285,13 +1291,13 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
         res["reject"] = f"1H EMA20 음의 이격 과다 ({ema_dist1:.1f}% < -{max_ema_drop:.1f}%)"
         return res
 
-    # 4) 상위 추세(1D·4H 확정 종가) — 완연한 하락 역배열만
+    # 4) 상위 추세 — 4H 하락 추세는 핵심 전제, 1D는 완연한 강세 정배열일 때만 역추세 숏 제외
     if not t1d or t1d.get("ema50") is None:
         res["reject"] = "1D EMA50 데이터 부족"
         return res
-    ema_down_1d = t1d["ema20"] < t1d["ema50"] and t1d["close"] < t1d["ema50"]
-    if not ema_down_1d:
-        res["reject"] = "1D 하락 추세 미충족 (EMA20<EMA50·종가<EMA50 필요)"
+    strong_bull_1d = t1d["close"] > t1d["ema20"] > t1d["ema50"]
+    if strong_bull_1d:
+        res["reject"] = "1D 완연한 강세 정배열 (종가>EMA20>EMA50) — 역추세 숏 제외"
         return res
     if t4.get("ema50") is None:
         res["reject"] = "4H EMA50 데이터 부족"
@@ -1310,7 +1316,7 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
         return res
 
     # ---- 확정 종가 기준 숏 트리거 (1H·15m) ----
-    volr_min = cfg["volr_min_A"] if track == "A" else cfg["volr_min_B"]
+    volr_min = cfg["volr_min_A_short"] if track == "A" else cfg["volr_min_B_short"]
     flags = {}
     signals = []
     score = 0.0
@@ -1324,7 +1330,8 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
         and t15["close"] < t15["open"] and t15["close_pos"] <= 0.5
     )
     sustained_15m_short = bool(
-        t1["close"] < t1["ema20"] and t1["volr"] >= (0.9 if track == "B" else 0.6)
+        t1["close"] < t1["ema20"]
+        and t1["volr"] >= (cfg["volr_sustain_1h_B_short"] if track == "B" else 0.6)
     )
     # EMA20 저항 맞고 재하락(눌림목 숏) — 롱 눌림목 지지의 대칭
     touched_ema_res = t1["high"] >= t1["ema20"] * 0.992
@@ -1334,7 +1341,7 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
     rsi_ok_pb = t1["rsi"] is not None and 30.0 <= t1["rsi"] <= 60.0
     pullback_1h_short = bool(
         touched_ema_res and held_below_ema and bearish_1h and prior_ext_down and rsi_ok_pb
-        and t1["volr"] >= 0.7 and ema_down_4h
+        and t1["volr"] >= cfg["volr_min_pullback_short"] and ema_down_4h
     )
 
     # 트랙 B: 롱스퀴즈성 단발 급락(지속성 없는 15m 플러시) 탈락 — 대칭 필터
