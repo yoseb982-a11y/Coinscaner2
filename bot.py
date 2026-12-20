@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🚀 코인 급상승 스캔 + 텔레그램 자동 알림 봇
+🚀 코인 급상승(롱) + 하락(숏) 스캔 + 텔레그램 자동 알림 봇
 ====================================================
 - 데이터: Hyperliquid 공개 API (metaAndAssetCtxs, candleSnapshot 15m/1H/4H/1D)
           + fomo.family 공개 API (prices, market-stats) 교차 필터
 - 뉴스/트렌딩: 블록미디어 RSS · 블록체인투데이 RSS · Cointelegraph RSS · CoinGecko 트렌딩
 - 판정: 반드시 '미마감 진행 중인 마지막 봉'을 제외한 '직전 확정 마감봉'만 사용
+- 방향: 🟢 롱(상승 돌파·눌림목 지지) / 🔴 숏(하락 이탈·EMA20 저항 재하락) — 한 채팅방에서 구분 표시
+        숏은 Hyperliquid Perps(선물) 거래 가능 종목만 대상, 과매도·음수 펀딩비(숏 스퀴즈) 필터 적용
 - 알림: 텔레그램 sendMessage (TELEGRAM_BOT_TOKEN). CHAT_ID가 비어 있으면
         getUpdates에서 /start를 보낸 최신 채팅방을 자동으로 찾아 state.json에 저장
 - AI 브리핑(선택): GEMINI_API_KEY 또는 OPENAI_API_KEY가 있을 때만 호출.
@@ -228,6 +230,13 @@ def get_config():
         "rsi_max_15m": 85.0,
         "max_ema_dist_pct_A": 7.0,       # 1H 종가가 EMA20보다 % 이상 위면 추격 과열
         "max_ema_dist_pct_B": 9.0,
+        # 숏(하락) 판정 기준 — 롱보다 엄격한 과매도·숏 스퀴즈 안전 필터
+        "funding_min_daily_pct_short": -0.15,  # 일간 환산 펀딩비 -0.15%/일 미만이면 숏 스퀴즈 위험 제외
+        "rsi_min_15m_short": 20.0,   # 15m RSI < 20 → 과매도 바닥 추격 금지
+        "rsi_min_1h_short": 24.0,    # 1H RSI < 24 → 과매도 제외
+        "rsi_min_4h_short": 22.0,    # 4H RSI < 22 → 과매도 제외
+        "max_ema_drop_pct_A": 7.0,   # 1H 종가가 EMA20보다 % 이상 아래면 추격 매도 과다
+        "max_ema_drop_pct_B": 9.0,
     }
     return cfg
 
@@ -259,6 +268,20 @@ def save_state(state, path=STATE_PATH):
         os.replace(tmp, path)
     except Exception as e:
         log(f"state.json 저장 실패: {e}")
+
+
+def notify_key(direction, ticker):
+    """state.json 중복 방지 키 — 롱·숏이 서로 간섭하지 않게 LONG:/SHORT: 로 분리."""
+    return f"{'SHORT' if direction == 'short' else 'LONG'}:{ticker}"
+
+
+def get_last_notified(last_notified_coins, direction, ticker):
+    """방향별 최근 알림 기록 조회. 롱은 기존 티커 단독 키(레거시)도 호환해 읽는다."""
+    ln = last_notified_coins or {}
+    rec = ln.get(notify_key(direction, ticker))
+    if rec is None and direction != "short":
+        rec = ln.get(ticker)
+    return rec
 
 
 # ============================================================
@@ -923,8 +946,57 @@ def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None)
     return [n for _, n in scored[:max_n]], trending_syms
 
 
-def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg):
-    """트랙 A/B 별 규칙으로 후보 1종을 판정. status: alert / reject / excluded."""
+def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None):
+    """숏(하락) 후보 선정 — ctxs(Hyperliquid Perps)만 대상으로 하여 현물 전용 토큰은 제외된다."""
+    if major_symbols is None:
+        major_symbols = get_config()["major_symbols"]
+    trending_syms = {t["symbol"] for t in trending if t.get("symbol")}
+    scored = []
+    for name, c in ctxs.items():
+        if c.get("delisted") or c["mark"] <= 0:
+            continue
+        vol = c["vol24"]
+        chg = c["chg24"]
+        spot = fomo_spot_info(name, fomo_by_symbol)
+        score = 0.0
+        if name in major_symbols:
+            score += 100
+        if vol >= 5_000_000:
+            score += 30
+        elif vol >= 1_000_000:
+            score += 20
+        elif vol >= 300_000:
+            score += 12
+        elif vol >= 50_000:
+            score += 4
+        # 하락 방향에 가점 (롱 후보 선정과 대칭)
+        if chg <= -8:
+            score += 18
+        elif chg <= -4:
+            score += 12
+        elif chg <= -1.5:
+            score += 6
+        elif chg >= 8:
+            score -= 6
+        if name in trending_syms:
+            score += 10
+        if c.get("funding_daily_pct", 0.0) <= -0.03:
+            score += 4
+        if spot and spot["liquidity"] >= SPOT_LIQ_EXCLUDE_USD:
+            if spot["chg24"] <= -20:
+                score += 10
+            elif spot["chg24"] <= -8:
+                score += 5
+        if score > 0:
+            scored.append((score, name))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [n for _, n in scored[:max_n]], trending_syms
+
+
+def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long"):
+    """트랙 A/B 별 규칙으로 후보 1종을 판정 (direction: long=롱 / short=숏).
+    status: alert / reject / excluded."""
+    direction = "short" if str(direction).lower() == "short" else "long"
     mark = ctx["mark"]
     vol24 = ctx["vol24"]
     chg24 = ctx["chg24"]
@@ -932,6 +1004,10 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg):
         "ticker": ticker, "track": track, "price": mark, "chg24": chg24, "vol24": vol24,
         "ctx": ctx, "spot": spot, "metrics": {}, "signals": [], "flags": {}, "score": 0.0,
         "status": "reject", "reject": None, "tier": None, "liq_label": "",
+        "direction": direction,
+        "direction_label": "숏" if direction == "short" else "롱",
+        "tag": "[🔴 숏]" if direction == "short" else "[🟢 롱]",
+        "notify_key": notify_key(direction, ticker),
     }
 
     # ---- fomo 교차 표기 & 유동성 3단계 ----
@@ -977,6 +1053,9 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg):
     if not t1 or not t4:
         res["reject"] = "확정 캔들 데이터 부족"
         return res
+
+    if direction == "short":
+        return _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms, cfg)
 
     # ---- 공통 필터 ----
     # 1) 펀딩비 과열 (일간 환산)
@@ -1158,12 +1237,178 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg):
     return res
 
 
-# ============================================================
-# 보조 텍스트 (스타일/리스크/OI/뉴스)
-# ============================================================
-def estimate_style(flags, tfs):
+def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms, cfg):
+    """하락(숏) 타점 판정 — Hyperliquid Perps(선물) 거래 가능 종목만 대상 (현물 전용 토큰 제외).
+    상위 추세 1D·4H 모두 EMA20<EMA50·종가<EMA50 하락 역배열,
+    진입 트리거는 1H·15m 확정 종가 기준 20Lx 하향 이탈 또는 EMA20 저항 재하락(눌림목 숏).
+    숏 스퀴즈·과매도 안전 필터(RSI 바닥, 음수 펀딩비)는 롱보다 엄격하게 적용한다."""
+    t15 = tfs.get("15m")
+    t1 = tfs.get("1h")
     t4 = tfs.get("4h")
     t1d = tfs.get("1d")
+
+    # 숏은 Hyperliquid Perps(선물)에서만 진입 가능 — 현물 전용 토큰 제외
+    res["market_type"] = "[Perps 선물]"
+    res["market_type_short"] = "Perps"
+    if ctx.get("delisted"):
+        res["reject"] = "상장폐지 종목 — 숏 대상 제외"
+        return res
+
+    # ---- 숏 스퀴즈·과매도 안전 필터 (롱보다 엄격) ----
+    # 1) 음수 펀딩비 과열 컷 — 너무 마이너스면 숏 스퀴즈 위험
+    fund_daily = ctx["funding_daily_pct"]
+    fund_min = cfg["funding_min_daily_pct_short"]
+    if fund_daily < fund_min:
+        res["reject"] = (
+            f"음수 펀딩비 과열 ({fund_daily:+.4f}%/일 < {fund_min:.2f}%) — 숏 스퀴즈 위험"
+        )
+        return res
+
+    # 2) RSI 과매도 필터 — 바닥 추격 금지
+    r15 = t15["rsi"] if t15 else None
+    r1 = t1["rsi"]
+    r4 = t4["rsi"]
+    if r15 is not None and r15 < cfg["rsi_min_15m_short"]:
+        res["reject"] = f"RSI 과매도 (15m {r15:.1f} < {cfg['rsi_min_15m_short']:.0f})"
+        return res
+    if r1 is not None and r1 < cfg["rsi_min_1h_short"]:
+        res["reject"] = f"RSI 과매도 (1H {r1:.1f} < {cfg['rsi_min_1h_short']:.0f})"
+        return res
+    if r4 is not None and r4 < cfg["rsi_min_4h_short"]:
+        res["reject"] = f"RSI 과매도 (4H {r4:.1f} < {cfg['rsi_min_4h_short']:.0f})"
+        return res
+
+    # 3) 1H EMA20 음의 이격 과다 (추격 매도 방지)
+    ema_dist1 = ((t1["close"] / t1["ema20"] - 1.0) * 100.0) if t1["ema20"] else 0.0
+    max_ema_drop = cfg["max_ema_drop_pct_A"] if track == "A" else cfg["max_ema_drop_pct_B"]
+    if ema_dist1 < -max_ema_drop:
+        res["reject"] = f"1H EMA20 음의 이격 과다 ({ema_dist1:.1f}% < -{max_ema_drop:.1f}%)"
+        return res
+
+    # 4) 상위 추세(1D·4H 확정 종가) — 완연한 하락 역배열만
+    if not t1d or t1d.get("ema50") is None:
+        res["reject"] = "1D EMA50 데이터 부족"
+        return res
+    ema_down_1d = t1d["ema20"] < t1d["ema50"] and t1d["close"] < t1d["ema50"]
+    if not ema_down_1d:
+        res["reject"] = "1D 하락 추세 미충족 (EMA20<EMA50·종가<EMA50 필요)"
+        return res
+    if t4.get("ema50") is None:
+        res["reject"] = "4H EMA50 데이터 부족"
+        return res
+    ema_down_4h = t4["ema20"] < t4["ema50"] and t4["close"] < t4["ema50"]
+    if not ema_down_4h:
+        res["reject"] = "4H 하락 추세 미충족 (EMA20<EMA50·종가<EMA50 필요)"
+        return res
+
+    # 5) 1H 하락 구조 — 확정 종가 < EMA20 < EMA50
+    if t1.get("ema50") is None:
+        res["reject"] = "1H EMA50 데이터 부족"
+        return res
+    if not (t1["close"] < t1["ema20"] < t1["ema50"]):
+        res["reject"] = "1H 하락 구조 미충족 (종가<EMA20<EMA50 필요)"
+        return res
+
+    # ---- 확정 종가 기준 숏 트리거 (1H·15m) ----
+    volr_min = cfg["volr_min_A"] if track == "A" else cfg["volr_min_B"]
+    flags = {}
+    signals = []
+    score = 0.0
+
+    breakdown_1h = bool(
+        t1["close"] < t1["lo20x"] and t1["volr"] >= volr_min
+        and t1["close"] < t1["open"] and t1["close_pos"] <= 0.5
+    )
+    breakdown_15m = bool(
+        t15 and t15["close"] < t15["lo20x"] and t15["volr"] >= volr_min
+        and t15["close"] < t15["open"] and t15["close_pos"] <= 0.5
+    )
+    sustained_15m_short = bool(
+        t1["close"] < t1["ema20"] and t1["volr"] >= (0.9 if track == "B" else 0.6)
+    )
+    # EMA20 저항 맞고 재하락(눌림목 숏) — 롱 눌림목 지지의 대칭
+    touched_ema_res = t1["high"] >= t1["ema20"] * 0.992
+    held_below_ema = t1["close"] <= t1["ema20"]
+    bearish_1h = t1["close"] < t1["open"] and t1["close_pos"] <= 0.45
+    prior_ext_down = t1["recent_low_prev"] <= t1["ema20"] * 0.98
+    rsi_ok_pb = t1["rsi"] is not None and 30.0 <= t1["rsi"] <= 60.0
+    pullback_1h_short = bool(
+        touched_ema_res and held_below_ema and bearish_1h and prior_ext_down and rsi_ok_pb
+        and t1["volr"] >= 0.7 and ema_down_4h
+    )
+
+    # 트랙 B: 롱스퀴즈성 단발 급락(지속성 없는 15m 플러시) 탈락 — 대칭 필터
+    if track == "B" and t15 and t15["chg1"] < -15.0 and t15["volr"] > 3.0 and t15["volr_prev"] < 0.8:
+        res["reject"] = "15m 단발 급락(롱스퀴즈성) — 거래량 지속성 미확인"
+        return res
+
+    if track == "A":
+        trigger = breakdown_1h or breakdown_15m or pullback_1h_short
+    else:
+        trigger = breakdown_1h or (breakdown_15m and sustained_15m_short) or pullback_1h_short
+
+    if not trigger:
+        res["reject"] = "숏 진입 트리거 미충족 (1H/15m 확정 종가 20Lx 이탈·EMA20 저항 재하락 대기)"
+        return res
+
+    # ---- 신호 문구 & 점수 ----
+    if breakdown_1h:
+        rsi_txt = f", RSI {r1:.1f}" if r1 is not None else ""
+        signals.append(
+            f"1H 확정봉 종가 ${fmt_price(t1['close'])} < 직전 20봉 저점(20Lx) ${fmt_price(t1['lo20x'])} 하향 이탈 "
+            f"(거래량 {t1['volr']:.2f}배{rsi_txt})"
+        )
+        score += 26
+    if breakdown_15m and (track == "A" or sustained_15m_short):
+        signals.append(
+            f"15m 확정봉 종가 ${fmt_price(t15['close'])} < 직전 20봉 저점(20Lx) ${fmt_price(t15['lo20x'])} 하향 이탈 "
+            f"(거래량 {t15['volr']:.2f}배)" + ("" if track == "A" else " · 1H 거래량 지속")
+        )
+        score += 16
+    if pullback_1h_short:
+        signals.append(
+            f"1H EMA20 저항(${fmt_price(t1['ema20'])}) 터치 후 재하락: 고가 ${fmt_price(t1['high'])} → "
+            f"종가 ${fmt_price(t1['close'])} 음봉 마감"
+            + (f" (RSI {r1:.1f})" if r1 is not None else "")
+        )
+        score += 20
+    # 1H 하락 구조 (모든 숏 타점 공통 근거)
+    signals.append(
+        f"1H 하락 구조: 확정 종가 ${fmt_price(t1['close'])} < EMA20 ${fmt_price(t1['ema20'])} "
+        f"< EMA50 ${fmt_price(t1['ema50'])}"
+    )
+    score += 5
+
+    score += min(t1["volr"], 3.0) * 4.0 + min(t4["volr"], 3.0) * 3.0
+    if t1d and t1d.get("ema50") is not None and t1d["ema20"] < t1d["ema50"] and t1d["close"] < t1d["ema50"]:
+        score += 8
+    if ticker in trending_syms:
+        score += 6
+    if track == "A":
+        score += 5
+
+    flags.update({
+        "breakdown_1h": breakdown_1h, "breakdown_15m": breakdown_15m,
+        "pullback_1h": pullback_1h_short,
+    })
+    res["flags"] = flags
+    res["signals"] = signals
+    res["score"] = score
+    res["status"] = "alert"
+    return res
+def estimate_style(flags, tfs, direction="long"):
+    t4 = tfs.get("4h")
+    t1d = tfs.get("1d")
+    if direction == "short":
+        strong_1d_down = bool(
+            t1d and t1d["ema50"] is not None and t1d["ema20"] < t1d["ema50"]
+            and t1d["close"] < t1d["ema50"] and t4 and t4["rsi"] is not None and t4["rsi"] <= 42.0
+        )
+        if strong_1d_down:
+            return "스윙(숏)", "약 3~7일"
+        if flags.get("breakdown_1h") or flags.get("pullback_1h"):
+            return "단기 스윙(숏)", "약 1~3일"
+        return "단타(숏)", "약 2~10시간"
     strong_1d = bool(
         t1d and t1d["ema50"] is not None and t1d["ema20"] > t1d["ema50"]
         and t1d["close"] > t1d["ema50"] and t4 and t4["rsi"] is not None and t4["rsi"] >= 58.0
@@ -1182,6 +1427,23 @@ def build_risk_text(res, tfs):
     t1 = tfs.get("1h")
     t4 = tfs.get("4h")
     t1d = tfs.get("1d")
+    if res.get("direction") == "short":
+        if t1d and t1d["ema50"] is not None and t1d["close"] < t1d["ema50"]:
+            tips.append("1D EMA50 아래 하락 추세 — 과매도 반등·숏 스퀴즈 변동성 주의")
+        if res["ctx"]["funding_daily_pct"] < -0.03:
+            tips.append(f"음수 펀딩비 부담({res['ctx']['funding_daily_pct']:+.3f}%/일) — 숏 스퀴즈 주의")
+        if t1 and t1["rsi"] is not None and t1["rsi"] < 35:
+            tips.append(f"1H RSI {t1['rsi']:.0f} — 과매도권 근접, 바닥 추격 주의")
+        if t4 and t4["rsi"] is not None and t4["rsi"] < 30:
+            tips.append(f"4H RSI {t4['rsi']:.0f} 과매도권 근접")
+        near20lx = None
+        if t1 and t1["lo20x"]:
+            near20lx = (1.0 - t1["lo20x"] / t1["close"]) * 100.0
+        if near20lx is not None and 0 < near20lx < 1.5 and not res["flags"].get("breakdown_1h"):
+            tips.append(f"1H 직전 저점 지지 ${fmt_price(t1['lo20x'])} 근접")
+        if not tips:
+            tips.append("손절 기준(직전 확정봉 고점·EMA20 회복) 사전 설정 필수")
+        return " / ".join(tips)
     if t1d and t1d["ema50"] is not None and t1d["close"] < t1d["ema50"]:
         tips.append("1D EMA50 아래 — 반등 초기 변동성 주의")
     if res["ctx"]["funding_daily_pct"] > 0.05:
@@ -1252,6 +1514,70 @@ def tf_line(label, tf):
     return f"• {label}: " + " · ".join(bits)
 
 
+def compute_short_levels(alert, tfs):
+    """숏 타점의 손절선(상단 저항/스윙 하이 위) · 1차/2차 익절선(하단 목표가) 계산.
+    기준 진입가는 1H 확정 종가이며, 손절선은 1H EMA20 · 1H 확정봉 고가(스윙 하이) 위 0.3% 버퍼,
+    익절선은 손절폭(R)의 1.0배 / 2.0배 아래로 계산한다."""
+    t1 = tfs.get("1h") or {}
+    t4 = tfs.get("4h") or {}
+    t1d = tfs.get("1d") or {}
+    entry = safe_float(t1.get("close"))
+    if not entry or entry <= 0:
+        entry = safe_float(alert.get("price"))
+    if not entry or entry <= 0:
+        return None
+
+    # 상단 저항/스윙 하이: 1H EMA20 · 1H 확정봉 고가(근접 저항) → 없으면 1H 직전 20봉 고점(20Hx)
+    primary = []
+    if t1.get("ema20") and t1["ema20"] > entry:
+        primary.append(("1H EMA20", t1["ema20"]))
+    if t1.get("high") and t1["high"] > entry:
+        primary.append(("1H 확정봉 고가", t1["high"]))
+    if primary:
+        stop_label, stop_ref = max(primary, key=lambda x: x[1])
+    elif t1.get("hi20x") and t1["hi20x"] > entry:
+        stop_label, stop_ref = "1H 직전 20봉 고점(20Hx)", t1["hi20x"]
+    else:
+        stop_label, stop_ref = "기준가 +2%", entry * 1.02
+    stop = stop_ref * 1.003  # 저항/스윙 하이 위 0.3% 버퍼
+    risk = stop - entry
+    if risk <= 0:
+        stop_label, stop_ref = "기준가 +2%", entry * 1.02
+        stop = stop_ref
+        risk = stop - entry
+
+    tp1 = entry - risk * 1.0
+    tp2 = entry - risk * 2.0
+    if tp1 <= 0:
+        tp1 = entry * 0.5
+    if tp2 <= 0:
+        tp2 = entry * 0.25
+
+    supports = []
+    for label, val in (
+        ("1H 직전 20봉 저점(20Lx)", t1.get("lo20x")),
+        ("1H 볼린저 하단", t1.get("bb_lo")),
+        ("4H 직전 20봉 저점(20Lx)", t4.get("lo20x")),
+        ("4H 볼린저 하단", t4.get("bb_lo")),
+        ("1D 직전 20봉 저점(20Lx)", t1d.get("lo20x")),
+    ):
+        if val and 0 < val < entry:
+            supports.append((label, val))
+    supports.sort(key=lambda x: -x[1])  # 진입가에 가까운 순 (높은 가격 → 낮은 가격)
+
+    return {
+        "entry": entry,
+        "stop": stop,
+        "stop_ref": stop_ref,
+        "stop_label": stop_label,
+        "risk": risk,
+        "risk_pct": risk / entry * 100.0,
+        "tp1": tp1, "tp1_pct": (1.0 - tp1 / entry) * 100.0,
+        "tp2": tp2, "tp2_pct": (1.0 - tp2 / entry) * 100.0,
+        "supports": supports,
+    }
+
+
 # ============================================================
 # 메시지 조립
 # ============================================================
@@ -1261,14 +1587,22 @@ def build_alert_message(alert, market_summary, ai_text=None, ai_source=None, now
     ctx = alert["ctx"]
     spot = alert["spot"]
     m = alert["metrics"]
+    is_short = alert.get("direction") == "short"
+    dir_head = "[🔴 숏 진입]" if is_short else "[🟢 롱 진입]"
+    chart_icon = "📉" if is_short else "📈"
     track_title = "트랙 A · 메이저" if alert["track"] == "A" else "트랙 B · 알트·밈"
 
     lines = []
-    lines.append(f"🚀 [{track_title}] 진입 타점 포착 — {t}")
+    lines.append(f"{dir_head} [{track_title}] 진입 타점 포착 — {t}")
     lines.append(f"🕒 {fmt_kst(now_dt)} KST 기준 · 확정 마감봉 판정")
     lines.append("")
     lines.append(f"구분: {alert['market_type']}")
-    if spot:
+    if is_short:
+        liq_extra = f"선물 24h 거래대금 {fmt_usd(alert['vol24'])}"
+        if spot:
+            liq_extra += f" · 현물 유동성 {fmt_usd(spot['liquidity'])}"
+        lines.append(f"유동성: {alert['liq_label']} ({liq_extra})")
+    elif spot:
         lines.append(f"유동성: {alert['liq_label']} (현물 유동성 {fmt_usd(spot['liquidity'])})")
     else:
         lines.append(f"유동성: {alert['liq_label']} (선물 24h 거래대금 {fmt_usd(alert['vol24'])})")
@@ -1280,20 +1614,43 @@ def build_alert_message(alert, market_summary, ai_text=None, ai_source=None, now
     if alert.get("tier") == "high_risk":
         lines.append("⚠️ [초기 단타·고위험] 소액·짧은 익절 전용 구간")
     lines.append("")
-    lines.append("📈 진입 타점 근거 (확정 종가 기준)")
+    lines.append(f"{chart_icon} 진입 타점 근거 (확정 종가 기준)")
     for s in alert["signals"]:
         lines.append(f"• {s}")
+    if is_short:
+        lv = compute_short_levels(alert, m)
+        if lv:
+            lines.append("")
+            lines.append(f"🎯 숏 타점 계획 (기준 진입가 ${fmt_price(lv['entry'])} · 1H 확정 종가)")
+            lines.append(
+                f"• 손절선: ${fmt_price(lv['stop'])} (+{lv['risk_pct']:.2f}% · "
+                f"{lv['stop_label']} ${fmt_price(lv['stop_ref'])} 위 0.3%)"
+            )
+            lines.append(f"• 1차 익절: ${fmt_price(lv['tp1'])} (-{lv['tp1_pct']:.2f}% · 손절폭 1.0배)")
+            lines.append(f"• 2차 익절: ${fmt_price(lv['tp2'])} (-{lv['tp2_pct']:.2f}% · 손절폭 2.0배)")
+            if lv["supports"]:
+                sup_txt = " / ".join(f"{lbl} ${fmt_price(val)}" for lbl, val in lv["supports"][:3])
+                lines.append(f"• 하단 지지 참고: {sup_txt}")
     lines.append("")
     lines.append("🧭 멀티 타임프레임")
     for key in TF_KEYS:
         lines.append(tf_line(TF_LABEL[key], m.get(key)))
-    hx_bits = []
-    for key in TF_KEYS:
-        tf = m.get(key)
-        if tf:
-            hx_bits.append(f"{TF_LABEL[key]} ${fmt_price(tf['hi20x'])}")
-    if hx_bits:
-        lines.append("• 직전 20봉 고점(20Hx): " + " / ".join(hx_bits))
+    if is_short:
+        lx_bits = []
+        for key in TF_KEYS:
+            tf = m.get(key)
+            if tf:
+                lx_bits.append(f"{TF_LABEL[key]} ${fmt_price(tf['lo20x'])}")
+        if lx_bits:
+            lines.append("• 직전 20봉 저점(20Lx): " + " / ".join(lx_bits))
+    else:
+        hx_bits = []
+        for key in TF_KEYS:
+            tf = m.get(key)
+            if tf:
+                hx_bits.append(f"{TF_LABEL[key]} ${fmt_price(tf['hi20x'])}")
+        if hx_bits:
+            lines.append("• 직전 20봉 고점(20Hx): " + " / ".join(hx_bits))
     lines.append("")
     lines.append("📰 관련 뉴스")
     matched = alert.get("news") or []
@@ -1325,9 +1682,13 @@ def build_alert_message(alert, market_summary, ai_text=None, ai_source=None, now
 def build_ai_prompt(alert):
     m = alert["metrics"]
     ctx = alert["ctx"]
+    is_short = alert.get("direction") == "short"
+    dir_txt = "🔴 숏 진입" if is_short else "🟢 롱 진입"
     lines = []
-    lines.append(f"종목: {alert['ticker']} ({'트랙 A 메이저' if alert['track'] == 'A' else '트랙 B 알트·밈'})")
-    lines.append(f"구분: {alert['market_type']}")
+    lines.append(
+        f"종목: {alert['ticker']} ({'트랙 A 메이저' if alert['track'] == 'A' else '트랙 B 알트·밈'} · {dir_txt})"
+    )
+    lines.append(f"구분: {alert['market_type']} · 방향: {'숏(하락)' if is_short else '롱(상승)'}")
     lines.append(f"유동성: {alert['liq_label']}")
     lines.append(
         f"현재가 ${fmt_price(alert['price'])}, 24h {alert['chg24']:+.2f}%, "
@@ -1345,19 +1706,36 @@ def build_ai_prompt(alert):
         bb_s = f"${fmt_price(tf['bb_lo'])}~${fmt_price(tf['bb_up'])}" if tf.get("bb_up") is not None else "n/a"
         lines.append(
             f"- {TF_LABEL[key]}: 종가 ${fmt_price(tf['close'])}, EMA20 ${fmt_price(tf['ema20'])} / EMA50 {e50} ({ema}), "
-            f"RSI {rsi_s}, 거래량 {tf['volr']:.2f}배, 20Hx ${fmt_price(tf['hi20x'])}, 볼린저 {bb_s}"
+            f"RSI {rsi_s}, 거래량 {tf['volr']:.2f}배, 20Hx ${fmt_price(tf['hi20x'])}, 20Lx ${fmt_price(tf['lo20x'])}, 볼린저 {bb_s}"
         )
     lines.append("포착 신호: " + " | ".join(alert["signals"]))
+    if is_short:
+        lv = compute_short_levels(alert, m)
+        if lv:
+            lines.append(
+                f"숏 타점 계획(참고 수치): 손절 ${fmt_price(lv['stop'])} (+{lv['risk_pct']:.2f}%, "
+                f"{lv['stop_label']} ${fmt_price(lv['stop_ref'])} 위), "
+                f"1차 익절 ${fmt_price(lv['tp1'])} (-{lv['tp1_pct']:.2f}%), "
+                f"2차 익절 ${fmt_price(lv['tp2'])} (-{lv['tp2_pct']:.2f}%)"
+            )
     lines.append("관련 뉴스:")
     if alert.get("news"):
         for n in alert["news"][:3]:
             lines.append(f"- {n['title']} ({n['source']})")
     else:
         lines.append("- 없음")
-    lines.append(
-        "요청: 위 지표만 근거로 ① 이 타점이 왜 유효한지 기술적 해석 ② 예상 보유 기간(추정) ③ 주요 리스크를 "
-        "각 1~2문장, 총 5줄 이내 한국어로 작성하세요. 레버리지 배수·진입 금액·매수 수량은 추천하지 마세요."
-    )
+    if is_short:
+        lines.append(
+            "요청: 위 지표만 근거로 ① 이 숏(하락) 타점이 왜 유효한지 기술적 해석 ② 예상 보유 기간(추정) "
+            "③ 주요 리스크(과매도 반등·숏 스퀴즈 포함)를 각 1~2문장, 총 5줄 이내 한국어로 작성하세요. "
+            "레버리지 배수·진입 금액·진입 수량은 추천하지 마세요. "
+            "표시된 손절·익절 수치는 참고용이며 단정적 목표가로 표현하지 마세요."
+        )
+    else:
+        lines.append(
+            "요청: 위 지표만 근거로 ① 이 타점이 왜 유효한지 기술적 해석 ② 예상 보유 기간(추정) ③ 주요 리스크를 "
+            "각 1~2문장, 총 5줄 이내 한국어로 작성하세요. 레버리지 배수·진입 금액·매수 수량은 추천하지 마세요."
+        )
     return "\n".join(lines)
 
 
@@ -1551,9 +1929,10 @@ def compact_debug_line(res):
     t1 = tfs.get("1h")
     t4 = tfs.get("4h")
     t15 = tfs.get("15m")
+    is_short = res.get("direction") == "short"
     bits = [
         f"{res['ticker']:<8}",
-        f"[{res['track']}]",
+        f"[{'숏' if is_short else '롱'}·{res['track']}]",
         f"${fmt_price(res['price'])}",
         f"24h {res['chg24']:+.1f}%",
         f"vol {fmt_usd(res['vol24'])}",
@@ -1561,7 +1940,8 @@ def compact_debug_line(res):
     ]
     if t1 and t1.get("rsi") is not None:
         bits.append(
-            f"1H C={fmt_price(t1['close'])} 20Hx={fmt_price(t1['hi20x'])} vR={t1['volr']:.2f} RSI={t1['rsi']:.0f}"
+            f"1H C={fmt_price(t1['close'])} 20Hx={fmt_price(t1['hi20x'])} 20Lx={fmt_price(t1['lo20x'])} "
+            f"vR={t1['volr']:.2f} RSI={t1['rsi']:.0f}"
         )
     if t4 and t4.get("rsi") is not None:
         ema = "정" if (t4.get("ema50") is not None and t4["ema20"] > t4["ema50"]) else "역"
@@ -1613,30 +1993,39 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     news_items, news_status = fetch_news()
     log(f"CoinGecko 트렌딩 {len(trending)}종 · 뉴스 {len(news_items)}건 (피드별: {news_status})")
 
-    # 4) 후보 선정
-    candidates, trending_syms = select_candidates(
+    # 4) 후보 선정 (롱·숏 분리 — 숏은 Hyperliquid Perps만 대상)
+    long_candidates, trending_syms = select_candidates(
         ctxs, trending, fomo_by_symbol, cfg["max_scan_coins"], cfg["major_symbols"]
     )
-    log(f"후보 {len(candidates)}종 선정: {', '.join(candidates[:15])}{' ...' if len(candidates) > 15 else ''}")
+    short_candidates, _ = select_short_candidates(
+        ctxs, trending, fomo_by_symbol, cfg["max_scan_coins"], cfg["major_symbols"]
+    )
+    log(f"롱 후보 {len(long_candidates)}종 선정: {', '.join(long_candidates[:15])}{' ...' if len(long_candidates) > 15 else ''}")
+    log(f"숏 후보 {len(short_candidates)}종 선정: {', '.join(short_candidates[:15])}{' ...' if len(short_candidates) > 15 else ''}")
 
-    # 5) 캔들 수집
+    # 5) 캔들 수집 (롱·숏 후보 합집합 — 중복 종목은 1회만)
+    all_candidates = list(dict.fromkeys(long_candidates + short_candidates))
     t0 = time.time()
-    candles = fetch_all_candles(candidates, now_ms)
-    log(f"확정 마감 캔들 수집 완료 ({time.time() - t0:.1f}s)")
+    candles = fetch_all_candles(all_candidates, now_ms)
+    log(f"확정 마감 캔들 수집 완료 ({len(all_candidates)}종 · {time.time() - t0:.1f}s)")
 
-    # 6) 평가
+    # 6) 평가 (롱 → 숏)
     alerts = []
     rejects = []
     reject_counter = Counter()
     trending_rank = {t["symbol"]: i + 1 for i, t in enumerate(trending) if t.get("symbol")}
+    tfs_cache = {}
 
-    for ticker in candidates:
+    def _tfs_for(tk):
+        if tk not in tfs_cache:
+            tfs_cache[tk] = {tf_key: analyze_tf(candles[tk].get(tf_key) or []) for tf_key in TF_KEYS}
+        return tfs_cache[tk]
+
+    def _evaluate(ticker, direction):
         track = "A" if ticker in cfg["major_symbols"] else "B"
-        tfs = {}
-        for tf_key in TF_KEYS:
-            tfs[tf_key] = analyze_tf(candles[ticker].get(tf_key) or [])
+        tfs = _tfs_for(ticker)
         spot = fomo_spot_info(ticker, fomo_by_symbol)
-        res = evaluate_candidate(ticker, track, ctxs[ticker], tfs, spot, trending_syms, cfg)
+        res = evaluate_candidate(ticker, track, ctxs[ticker], tfs, spot, trending_syms, cfg, direction=direction)
         res["oi_chg_text"] = compute_oi_change(state.get("oi_history", {}).get(ticker) or [], ctxs[ticker]["oi_usd"], now_epoch)
         if res["status"] == "alert":
             extra_names = []
@@ -1647,23 +2036,33 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
                     extra_names.append(tr["name"])
             res["news"] = match_news(ticker, news_items, extra_names)
             res["trending_rank"] = trending_rank.get(ticker)
-            res["style"], res["horizon"] = estimate_style(res["flags"], tfs)
+            res["style"], res["horizon"] = estimate_style(res["flags"], tfs, res.get("direction", direction))
             res["risk_text"] = build_risk_text(res, tfs)
             alerts.append(res)
         else:
-            reject_counter[res.get("reject") or "기타"] += 1
+            reason = res.get("reject") or "기타"
+            if direction == "short":
+                reason = "[숏] " + reason
+            reject_counter[reason] += 1
             rejects.append(res)
         if verbose or dry_run:
             print("   " + compact_debug_line(res), flush=True)
 
+    for ticker in long_candidates:
+        _evaluate(ticker, "long")
+    for ticker in short_candidates:
+        _evaluate(ticker, "short")
+
     alerts.sort(key=lambda a: -a["score"])
+    long_alerts = [a for a in alerts if a.get("direction") != "short"]
+    short_alerts = [a for a in alerts if a.get("direction") == "short"]
     market_summary = build_market_summary(ctxs, market_stats, trending)
 
-    # 7) 2시간 중복 방지 → 알림 대상 추림
+    # 7) 2시간 중복 방지 (LONG:SYMBOL / SHORT:SYMBOL — 롱·숏 상호 간섭 없음)
     cooldown_sec = cfg["notify_cooldown_minutes"] * 60
     to_notify = []
     for a in alerts:
-        last = (state.get("last_notified_coins") or {}).get(a["ticker"])
+        last = get_last_notified(state.get("last_notified_coins") or {}, a.get("direction", "long"), a["ticker"])
         skip_reason = None
         if last:
             last_epoch = safe_float(last.get("epoch"))
@@ -1679,7 +2078,7 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
                 )
         if skip_reason:
             a["skipped"] = skip_reason
-            log(f"[중복 생략] {a['ticker']}: {skip_reason}")
+            log(f"[중복 생략] {a['tag']} {a['ticker']}: {skip_reason}")
         else:
             to_notify.append(a)
 
@@ -1690,41 +2089,37 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         if cfg["GEMINI_API_KEY"] or cfg["OPENAI_API_KEY"]:
             ai_text, ai_source = generate_ai_briefing(a, cfg)
         msg = build_alert_message(a, market_summary, ai_text=ai_text, ai_source=ai_source, now_dt=now_dt)
+        record = {
+            "ticker": a["ticker"],
+            "direction": a.get("direction", "long"),
+            "market_type": a["market_type_short"],
+            "notified_at": now_dt.isoformat(timespec="seconds"),
+            "epoch": now_epoch,
+            "price": a["price"],
+        }
         if dry_run:
             print("\n" + "-" * 70)
-            print(f"[DRY-RUN] 아래 알림 메시지를 전송했을 것입니다 → {a['ticker']} ({a['market_type_short']})")
+            print(f"[DRY-RUN] 아래 알림 메시지를 전송했을 것입니다 → {a['tag']} {a['ticker']} ({a['market_type_short']})")
             print("-" * 70)
             print(msg)
             print("-" * 70 + "\n")
-            notified_records[a["ticker"]] = {
-                "ticker": a["ticker"],
-                "market_type": a["market_type_short"],
-                "notified_at": now_dt.isoformat(timespec="seconds"),
-                "epoch": now_epoch,
-                "price": a["price"],
-            }
+            notified_records[a["notify_key"]] = record
         else:
             ok, err = send_telegram(msg, cfg, state)
             if ok:
-                notified_records[a["ticker"]] = {
-                    "ticker": a["ticker"],
-                    "market_type": a["market_type_short"],
-                    "notified_at": now_dt.isoformat(timespec="seconds"),
-                    "epoch": now_epoch,
-                    "price": a["price"],
-                }
-                log(f"[텔레그램 전송 완료] {a['ticker']} ({a['market_type_short']})")
+                notified_records[a["notify_key"]] = record
+                log(f"[텔레그램 전송 완료] {a['tag']} {a['ticker']} ({a['market_type_short']})")
             else:
-                log(f"[텔레그램 전송 실패] {a['ticker']}: {err}")
+                log(f"[텔레그램 전송 실패] {a['tag']} {a['ticker']}: {err}")
                 print("\n" + "-" * 70)
-                print(f"[전송 실패 — 콘솔 출력] {a['ticker']}")
+                print(f"[전송 실패 — 콘솔 출력] {a['tag']} {a['ticker']}")
                 print("-" * 70)
                 print(msg)
                 print("-" * 70 + "\n")
 
     # 9) 상태 갱신
     oi_hist = state.setdefault("oi_history", {})
-    for ticker in candidates:
+    for ticker in all_candidates:
         arr = oi_hist.get(ticker) or []
         arr.append({"t": round(now_epoch, 1), "oi": ctxs[ticker]["oi_usd"]})
         arr = [x for x in arr if now_epoch - float(x.get("t", 0)) <= 26 * 3600]
@@ -1741,9 +2136,13 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
 
     state["last_scan_at"] = now_dt.isoformat(timespec="seconds")
     state["last_scan_summary"] = {
-        "scanned": len(candidates),
-        "evaluated": len(candidates),
+        "scanned": len(all_candidates),
+        "evaluated": len(all_candidates),
+        "long_candidates": len(long_candidates),
+        "short_candidates": len(short_candidates),
         "alerts": len(alerts),
+        "long_alerts": len(long_alerts),
+        "short_alerts": len(short_alerts),
         "notified": len(notified_records),
     }
     if dry_run:
@@ -1753,7 +2152,8 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
 
     # 10) 요약 로그
     log(
-        f"스캔 완료 — 후보 {len(candidates)}종 · 진입 타점 {len(alerts)}종 · "
+        f"스캔 완료 — 롱 후보 {len(long_candidates)}종 · 숏 후보 {len(short_candidates)}종 · "
+        f"진입 타점 롱 {len(long_alerts)}종 / 숏 {len(short_alerts)}종 · "
         f"알림 {'예정 ' if dry_run else ''}{len(notified_records)}종"
     )
     if reject_counter:
@@ -1761,9 +2161,9 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         log("제외 사유 상위: " + " | ".join(f"{k} {v}종" for k, v in top))
     for a in alerts:
         if a.get("skipped"):
-            log(f"  - {a['ticker']}: 진입 타점 포착이지만 {a['skipped']}")
+            log(f"  - {a['tag']} {a['ticker']}: 진입 타점 포착이지만 {a['skipped']}")
         else:
-            log(f"  - {a['ticker']} ({a['market_type_short']} · 트랙 {a['track']} · score {a['score']:.1f}): {a['signals'][0]}")
+            log(f"  - {a['tag']} {a['ticker']} ({a['market_type_short']} · 트랙 {a['track']} · score {a['score']:.1f}): {a['signals'][0]}")
     return True
 
 
