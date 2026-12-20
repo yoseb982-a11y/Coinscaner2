@@ -1,0 +1,9 @@
+# 개인 토큰/키가 들어가는 파일 — 절대 GitHub에 올리지 마세요
+.env
+state.json
+state.json.tmp
+
+# 실행 환경 부산물
+.venv/
+__pycache__/
+*.pyc
