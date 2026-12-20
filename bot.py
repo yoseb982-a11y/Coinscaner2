@@ -1458,6 +1458,44 @@ def discover_chat_id(token):
     return fallback, None
 
 
+TEST_PING_ID = "2026-12-20-test-1"
+TEST_PING_MESSAGE = (
+    "✅ [테스트] 코인 급상승 스캐너 텔레그램 알림이 정상 연결되었습니다!\n"
+    "이제 24시간 내내 30분마다 진입 타점이 포착되면 이 채팅방으로 바로 알려드립니다."
+)
+
+
+def maybe_send_test_ping(cfg, state):
+    """1회성 텔레그램 연결 테스트 알림 (TEST_PING_ID로 중복 방지)."""
+    if state.get("last_test_ping_id") == TEST_PING_ID:
+        log("[테스트 알림] 이미 전송된 테스트 핑 — 건너뜀")
+        return
+    token = cfg.get("TELEGRAM_BOT_TOKEN") or ""
+    chat_env = cfg.get("TELEGRAM_CHAT_ID") or ""
+    chat_saved = state.get("telegram_chat_id")
+    if not token:
+        log("[테스트 알림] TELEGRAM_BOT_TOKEN 없음 — 테스트 알림 생략")
+        return
+    if not chat_env and not chat_saved:
+        log("[테스트 알림] TELEGRAM_CHAT_ID 없음 — 테스트 알림 생략")
+        return
+    log(
+        "[테스트 알림] TELEGRAM_CHAT_ID 환경변수 "
+        + (f"감지됨(끝 4자리 {chat_env[-4:]})" if chat_env else "비어 있음")
+        + (" · state 저장 chat_id 있음" if chat_saved else "")
+        + " — 테스트 메시지 전송 시도"
+    )
+    ok, err = send_telegram(TEST_PING_MESSAGE, cfg, state)
+    if ok:
+        state["last_test_ping_id"] = TEST_PING_ID
+        if chat_env:
+            state["telegram_chat_id"] = chat_env
+        save_state(state, STATE_PATH)
+        log(f"[테스트 알림 전송 완료] id={TEST_PING_ID}")
+    else:
+        log(f"[테스트 알림 전송 실패] {err}")
+
+
 def split_message(text, limit=3900):
     if len(text) <= limit:
         return [text]
@@ -1547,6 +1585,10 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     log(f"스캔 시작 — {fmt_kst(now_dt)} KST" + (" [DRY-RUN: 전송/저장 없음]" if dry_run else ""))
 
     state = load_state(STATE_PATH)
+
+    # 0) 1회성 텔레그램 테스트 알림 (TEST_PING_ID당 1회)
+    if not dry_run:
+        maybe_send_test_ping(cfg, state)
 
     # 1) Hyperliquid 메타/컨텍스트
     try:
