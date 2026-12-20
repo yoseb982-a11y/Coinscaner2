@@ -1,0 +1,54 @@
+name: Crypto Scanner Telegram Bot
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crypto-scanner-telegram
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 1) 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 2) 이전 state.json 복원 (중복 알림 방지 · OI 이력 유지)
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: scanner-state-${{ github.run_id }}
+          restore-keys: |
+            scanner-state-
+
+      - name: 3) Python 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 4) 패키지 설치
+        run: pip install -r requirements.txt
+
+      - name: 5) 스캔 1회 실행 (30분마다 자동 알림)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SCAN_INTERVAL_MINUTES: '30'
+          NOTIFY_COOLDOWN_MINUTES: '120'
+        run: python bot.py --once
+
+      - name: 6) state.json 캐시 저장 (다음 실행으로 이어짐)
+        if: always() && hashFiles('state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: scanner-state-${{ github.run_id }}
