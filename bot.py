@@ -103,10 +103,14 @@ TF_SPAN_MS = {
 }
 TF_LABEL = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
 
-# 유동성 3단계 기준 (트랙 B 규칙, 전 종목 공통 적용)
+# 유동성 3단계 기준 (트랙 B 규칙, 전 종목 공통 적용 — 롱·숏 동일)
+#   제외   : 선물 24h 거래대금 < $1,000,000 (저유동성 휩쏘 컷)
+#   고위험 : 선물 24h 거래대금 $1,000,000 ~ $5,000,000 (또는 현물 유동성 $200,000 미만) → 초기 단타·고위험
+#   일반   : 선물 24h 거래대금 ≥ $5,000,000 또는 현물 유동성 ≥ $200,000
 SPOT_LIQ_EXCLUDE_USD = 50_000
 SPOT_LIQ_NORMAL_USD = 200_000
-PERP_VOL_NORMAL_USD = 1_000_000
+PERP_VOL_MIN_USD = 1_000_000       # 선물 24h 거래대금 절대 하한 — 미만은 롱·숏 모두 제외 (휩쏘 방지)
+PERP_VOL_NORMAL_USD = 5_000_000    # 선물 24h 거래대금 일반 진입 기준 (기존 $1M → $5M 상향)
 
 # 뉴스 매칭용 한글·영문 별칭(제목에 티커가 없어도 매칭되도록)
 KOREAN_ALIASES = {
@@ -227,13 +231,13 @@ def get_config():
         "rsi_max_1h_B": 76.0,
         "rsi_max_4h_A": 82.0,
         "rsi_max_4h_B": 78.0,
-        "rsi_max_15m": 85.0,
+        "rsi_max_15m": 72.0,             # 롱: 15m RSI 72 초과 추격 매수 보류 (기존 85 → 72, 눌림 손절 방지)
         "max_ema_dist_pct_A": 7.0,       # 1H 종가가 EMA20보다 % 이상 위면 추격 과열
         "max_ema_dist_pct_B": 9.0,
         # 숏(하락) 판정 기준 — 롱보다 엄격한 과매도·숏 스퀴즈 안전 필터
-        "funding_min_daily_pct_short": -0.15,  # 일간 환산 펀딩비 -0.15%/일 미만이면 숏 스퀴즈 위험 제외
-        "rsi_min_15m_short": 20.0,   # 15m RSI < 20 → 과매도 바닥 추격 금지
-        "rsi_min_1h_short": 24.0,    # 1H RSI < 24 → 과매도 제외
+        "funding_min_daily_pct_short": -0.05,  # 일간 펀딩비 <= -0.05%/일이면 숏 스퀴즈 위험 차단 (기존 -0.15 → -0.05)
+        "rsi_min_15m_short": 32.0,   # 15m RSI < 32 → 과매도 바닥 추격 금지 (기존 20 → 32)
+        "rsi_min_1h_short": 32.0,    # 1H RSI < 32 → 과매도 제외 (기존 24 → 32)
         "rsi_min_4h_short": 22.0,    # 4H RSI < 22 → 과매도 제외
         "max_ema_drop_pct_A": 7.0,   # 1H 종가가 EMA20보다 % 이상 아래면 추격 매도 과다
         "max_ema_drop_pct_B": 9.0,
@@ -917,6 +921,8 @@ def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None)
         if c.get("delisted") or c["mark"] <= 0:
             continue
         vol = c["vol24"]
+        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $1M 미만은 롱 후보에서도 제외
+            continue
         chg = c["chg24"]
         spot = fomo_spot_info(name, fomo_by_symbol)
         score = 0.0
@@ -926,10 +932,6 @@ def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None)
             score += 30
         elif vol >= 1_000_000:
             score += 20
-        elif vol >= 300_000:
-            score += 12
-        elif vol >= 50_000:
-            score += 4
         if chg >= 8:
             score += 18
         elif chg >= 4:
@@ -961,6 +963,8 @@ def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols
         if c.get("delisted") or c["mark"] <= 0:
             continue
         vol = c["vol24"]
+        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $1M 미만은 숏 후보에서도 제외
+            continue
         chg = c["chg24"]
         spot = fomo_spot_info(name, fomo_by_symbol)
         score = 0.0
@@ -970,10 +974,6 @@ def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols
             score += 30
         elif vol >= 1_000_000:
             score += 20
-        elif vol >= 300_000:
-            score += 12
-        elif vol >= 50_000:
-            score += 4
         # 하락 방향에 가점 (롱 후보 선정과 대칭)
         if chg <= -8:
             score += 18
@@ -998,8 +998,74 @@ def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols
     return [n for _, n in scored[:max_n]], trending_syms
 
 
-def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long"):
+def evaluate_btc_trend(tfs):
+    """대장 BTC의 4H·1H 확정 종가·EMA20·EMA50 배열로 시장 추세를 판정한다.
+
+    - weak (알트 롱 차단)  : 4H·1H 모두 약세 — 종가 < EMA20 또는 EMA20 < EMA50(역배열)
+    - strong (알트 숏 차단): 4H·1H 모두 강세 정배열 — 종가 > EMA20 > EMA50
+    데이터가 부족하면 None을 반환해 필터를 적용하지 않는다(기존 동작 유지).
+    """
+    t1 = (tfs or {}).get("1h")
+    t4 = (tfs or {}).get("4h")
+    if not t1 or not t4:
+        return None
+
+    def _state(tf):
+        close = tf.get("close")
+        ema20 = tf.get("ema20")
+        ema50 = tf.get("ema50")
+        if close is None or ema20 is None:
+            return None
+        bear_align = ema50 is not None and ema20 < ema50
+        bull_align = ema50 is not None and ema20 > ema50
+        return {
+            "close": close, "ema20": ema20, "ema50": ema50,
+            "weak": bool(close < ema20 or bear_align),
+            "strong": bool(close > ema20 and bull_align),
+            "bear_align": bool(bear_align), "bull_align": bool(bull_align),
+        }
+
+    s1 = _state(t1)
+    s4 = _state(t4)
+    if not s1 or not s4:
+        return None
+    weak = bool(s4["weak"] and s1["weak"])
+    strong = bool(s4["strong"] and s1["strong"])
+    if weak:
+        label = "약세"
+    elif strong:
+        label = "강세 정배열"
+    else:
+        label = "혼조/중립"
+    return {
+        "4h": s4, "1h": s1,
+        "weak": weak, "strong": strong, "label": label,
+        "block_long": weak, "block_short": strong,
+    }
+
+
+def btc_trend_summary(btc_trend):
+    """로그·메시지용 BTC 추세 요약 문자열."""
+    if not btc_trend:
+        return "BTC 추세 데이터 부족(필터 미적용)"
+    parts = []
+    for key, label in (("4h", "4H"), ("1h", "1H")):
+        s = btc_trend[key]
+        pos = ">" if s["close"] >= s["ema20"] else "<"
+        align = "정배열" if s["bull_align"] else ("역배열" if s["bear_align"] else "-")
+        parts.append(f"{label} C ${fmt_price(s['close'])} {pos} EMA20 ${fmt_price(s['ema20'])} ({align})")
+    if btc_trend["weak"]:
+        effect = " → 알트 롱 시그널 보류"
+    elif btc_trend["strong"]:
+        effect = " → 역추세 알트 숏 시그널 보류"
+    else:
+        effect = " → 방향 제한 없음"
+    return f"BTC {btc_trend['label']} · " + " / ".join(parts) + effect
+
+
+def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long", btc_trend=None):
     """트랙 A/B 별 규칙으로 후보 1종을 판정 (direction: long=롱 / short=숏).
+    btc_trend: evaluate_btc_trend() 결과. BTC 약세면 알트 롱, BTC 강세 정배열이면 알트 숏을 차단한다.
     status: alert / reject / excluded."""
     direction = "short" if str(direction).lower() == "short" else "long"
     mark = ctx["mark"]
@@ -1019,21 +1085,22 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
     perp_vol = vol24
     spot_liq = spot["liquidity"] if spot else None
 
-    if perp_vol >= PERP_VOL_NORMAL_USD or (spot_liq is not None and spot_liq >= SPOT_LIQ_NORMAL_USD):
+    # 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $1M 미만은 롱·숏 모두 제외
+    if perp_vol < PERP_VOL_MIN_USD:
+        tier = "excluded"
+        liq_label = "선물 24h 거래대금 $1,000,000 미만 제외 (저유동성 휩쏘 방지)"
+    elif perp_vol >= PERP_VOL_NORMAL_USD or (spot_liq is not None and spot_liq >= SPOT_LIQ_NORMAL_USD):
         tier = "normal"
         liq_label = "일반 진입 가능"
     elif spot_liq is not None and spot_liq < SPOT_LIQ_EXCLUDE_USD:
-        tier = "excluded"
-        liq_label = "현물 유동성 $50,000 미만 제외"
+        tier = "high_risk"
+        liq_label = "초기 단타·고위험 (현물 유동성 $50,000 미만·선물 24h 거래대금 $5M 미만)"
     elif spot_liq is not None and spot_liq < SPOT_LIQ_NORMAL_USD:
         tier = "high_risk"
-        liq_label = "초기 단타·고위험"
-    elif perp_vol < SPOT_LIQ_EXCLUDE_USD:
-        tier = "excluded"
-        liq_label = "선물 24h 거래대금 $50,000 미만 제외"
+        liq_label = "초기 단타·고위험 (현물 유동성 $200,000 미만·선물 24h 거래대금 $5M 미만)"
     else:
         tier = "high_risk"
-        liq_label = "초기 단타·고위험 (선물 24h 거래대금 $1M 미만)"
+        liq_label = "초기 단타·고위험 (선물 24h 거래대금 $5M 미만)"
 
     res["tier"] = tier
     res["liq_label"] = liq_label
@@ -1058,6 +1125,15 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
     if not t1 or not t4:
         res["reject"] = "확정 캔들 데이터 부족"
         return res
+
+    # ---- 대장 BTC 추세 필터 (역추세 진입 차단 · BTC 자체 시그널은 예외) ----
+    if btc_trend and str(ticker).upper() != "BTC":
+        if direction == "long" and btc_trend.get("weak"):
+            res["reject"] = "대장 BTC 약세 추세 필터 (4H·1H 모두 종가<EMA20 또는 역배열) — 알트 롱 보류"
+            return res
+        if direction == "short" and btc_trend.get("strong"):
+            res["reject"] = "대장 BTC 강세 정배열 필터 (4H·1H 모두 종가>EMA20>EMA50) — 역추세 알트 숏 보류"
+            return res
 
     if direction == "short":
         return _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms, cfg)
@@ -1264,9 +1340,9 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
     # 1) 음수 펀딩비 과열 컷 — 너무 마이너스면 숏 스퀴즈 위험
     fund_daily = ctx["funding_daily_pct"]
     fund_min = cfg["funding_min_daily_pct_short"]
-    if fund_daily < fund_min:
+    if fund_daily <= fund_min:
         res["reject"] = (
-            f"음수 펀딩비 과열 ({fund_daily:+.4f}%/일 < {fund_min:.2f}%) — 숏 스퀴즈 위험"
+            f"음수 펀딩비 과열 ({fund_daily:+.4f}%/일 <= {fund_min:.2f}%) — 숏 스퀴즈 위험"
         )
         return res
 
@@ -1481,11 +1557,15 @@ def compute_oi_change(hist, oi_now, now_epoch):
     return f"직전 대비 {chg:+.2f}% ({mins}분 전)"
 
 
-def build_market_summary(ctxs, market_stats, trending):
+def build_market_summary(ctxs, market_stats, trending, btc_trend=None):
     parts = []
     btc = ctxs.get("BTC")
     if btc:
         parts.append(f"BTC ${fmt_price(btc['mark'])} ({btc['chg24']:+.2f}%)")
+    if btc_trend:
+        def _state_word(s):
+            return "약세" if s["weak"] else ("강세" if s["strong"] else "중립")
+        parts.append(f"BTC 추세 4H {_state_word(btc_trend['4h'])} · 1H {_state_word(btc_trend['1h'])}")
     if market_stats.get("btc_dominance") is not None:
         parts.append(f"BTC.D {market_stats['btc_dominance']:.1f}%")
     if market_stats.get("fng_class"):
@@ -2010,13 +2090,16 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     log(f"롱 후보 {len(long_candidates)}종 선정: {', '.join(long_candidates[:15])}{' ...' if len(long_candidates) > 15 else ''}")
     log(f"숏 후보 {len(short_candidates)}종 선정: {', '.join(short_candidates[:15])}{' ...' if len(short_candidates) > 15 else ''}")
 
-    # 5) 캔들 수집 (롱·숏 후보 합집합 — 중복 종목은 1회만)
+    # 5) 캔들 수집 (롱·숏 후보 합집합 — 중복 종목은 1회만) + 대장 BTC 추세 판정용 BTC 보장
     all_candidates = list(dict.fromkeys(long_candidates + short_candidates))
+    fetch_tickers = list(all_candidates)
+    if "BTC" in ctxs and "BTC" not in fetch_tickers:
+        fetch_tickers.append("BTC")
     t0 = time.time()
-    candles = fetch_all_candles(all_candidates, now_ms)
-    log(f"확정 마감 캔들 수집 완료 ({len(all_candidates)}종 · {time.time() - t0:.1f}s)")
+    candles = fetch_all_candles(fetch_tickers, now_ms)
+    log(f"확정 마감 캔들 수집 완료 ({len(fetch_tickers)}종 · {time.time() - t0:.1f}s)")
 
-    # 6) 평가 (롱 → 숏)
+    # 6) 평가 (롱 → 숏) — 먼저 대장 BTC 추세를 판정해 알트 역추세 진입을 차단한다
     alerts = []
     rejects = []
     reject_counter = Counter()
@@ -2028,11 +2111,17 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
             tfs_cache[tk] = {tf_key: analyze_tf(candles[tk].get(tf_key) or []) for tf_key in TF_KEYS}
         return tfs_cache[tk]
 
+    btc_trend = evaluate_btc_trend(_tfs_for("BTC")) if "BTC" in candles else None
+    log(f"[대장 BTC 추세 필터] {btc_trend_summary(btc_trend)}")
+
     def _evaluate(ticker, direction):
         track = "A" if ticker in cfg["major_symbols"] else "B"
         tfs = _tfs_for(ticker)
         spot = fomo_spot_info(ticker, fomo_by_symbol)
-        res = evaluate_candidate(ticker, track, ctxs[ticker], tfs, spot, trending_syms, cfg, direction=direction)
+        res = evaluate_candidate(
+            ticker, track, ctxs[ticker], tfs, spot, trending_syms, cfg,
+            direction=direction, btc_trend=btc_trend,
+        )
         res["oi_chg_text"] = compute_oi_change(state.get("oi_history", {}).get(ticker) or [], ctxs[ticker]["oi_usd"], now_epoch)
         if res["status"] == "alert":
             extra_names = []
@@ -2063,7 +2152,7 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     alerts.sort(key=lambda a: -a["score"])
     long_alerts = [a for a in alerts if a.get("direction") != "short"]
     short_alerts = [a for a in alerts if a.get("direction") == "short"]
-    market_summary = build_market_summary(ctxs, market_stats, trending)
+    market_summary = build_market_summary(ctxs, market_stats, trending, btc_trend=btc_trend)
 
     # 7) 2시간 중복 방지 (LONG:SYMBOL / SHORT:SYMBOL — 롱·숏 상호 간섭 없음)
     cooldown_sec = cfg["notify_cooldown_minutes"] * 60
@@ -2151,6 +2240,7 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         "long_alerts": len(long_alerts),
         "short_alerts": len(short_alerts),
         "notified": len(notified_records),
+        "btc_trend": (btc_trend or {}).get("label"),
     }
     if dry_run:
         log("[DRY-RUN] state.json 저장 생략")
@@ -2159,7 +2249,7 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
 
     # 10) 요약 로그
     log(
-        f"스캔 완료 — 롱 후보 {len(long_candidates)}종 · 숏 후보 {len(short_candidates)}종 · "
+        f"스캔 완료 — BTC 추세 {(btc_trend or {}).get('label', '데이터 부족')} · 롱 후보 {len(long_candidates)}종 · 숏 후보 {len(short_candidates)}종 · "
         f"진입 타점 롱 {len(long_alerts)}종 / 숏 {len(short_alerts)}종 · "
         f"알림 {'예정 ' if dry_run else ''}{len(notified_records)}종"
     )
