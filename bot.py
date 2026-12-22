@@ -236,8 +236,8 @@ def get_config():
         "max_ema_dist_pct_B": 9.0,
         # 숏(하락) 판정 기준 — 롱보다 엄격한 과매도·숏 스퀴즈 안전 필터
         "funding_min_daily_pct_short": -0.05,  # 일간 펀딩비 <= -0.05%/일이면 숏 스퀴즈 위험 차단 (기존 -0.15 → -0.05)
-        "rsi_min_15m_short": 32.0,   # 15m RSI < 32 → 과매도 바닥 추격 금지 (기존 20 → 32)
-        "rsi_min_1h_short": 32.0,    # 1H RSI < 32 → 과매도 제외 (기존 24 → 32)
+        "rsi_min_15m_short": 38.0,   # 15m RSI < 38 → 과매도 바닥 추격 금지 (기존 32 → 38)
+        "rsi_min_1h_short": 38.0,    # 1H RSI < 38 → 과매도 제외 (기존 32 → 38)
         "rsi_min_4h_short": 22.0,    # 4H RSI < 22 → 과매도 제외
         "max_ema_drop_pct_A": 7.0,   # 1H 종가가 EMA20보다 % 이상 아래면 추격 매도 과다
         "max_ema_drop_pct_B": 9.0,
@@ -1414,7 +1414,7 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
     held_below_ema = t1["close"] <= t1["ema20"]
     bearish_1h = t1["close"] < t1["open"] and t1["close_pos"] <= 0.45
     prior_ext_down = t1["recent_low_prev"] <= t1["ema20"] * 0.98
-    rsi_ok_pb = t1["rsi"] is not None and 30.0 <= t1["rsi"] <= 60.0
+    rsi_ok_pb = t1["rsi"] is not None and cfg["rsi_min_1h_short"] <= t1["rsi"] <= 60.0
     pullback_1h_short = bool(
         touched_ema_res and held_below_ema and bearish_1h and prior_ext_down and rsi_ok_pb
         and t1["volr"] >= cfg["volr_min_pullback_short"] and ema_down_4h

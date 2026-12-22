@@ -4,7 +4,7 @@
 
 검증 항목
 - 대장 BTC 추세 필터: BTC 하락장 알트 롱 차단 / BTC 상승장 역추세 알트 숏 차단 / BTC 자체 시그널 예외
-- 단기 과열·과매도·음수 펀딩비 컷: 롱 15m RSI > 72, 숏 15m·1H RSI < 32, 숏 일간 펀딩비 <= -0.05%
+- 단기 과열·과매도·음수 펀딩비 컷: 롱 15m RSI > 72, 숏 15m·1H RSI < 38, 숏 일간 펀딩비 <= -0.05%
 - 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $1M 미만 롱·숏 모두 제외 + 유동성 3단계 유지
 - 텔레그램 메시지 포맷·로그 감지 패턴([텔레그램 전송 완료], [🟢 롱], [🔴 숏]) 보존
 
@@ -85,14 +85,14 @@ def short_tfs():
     )
     t1 = make_tf(
         ema20=84.0, ema50=90.0, close=80.0, open=82.5, high=83.5, low=79.8,
-        hi20x=88.0, lo20x=80.5, volr=1.5, rsi=36.0, chg1=-2.5, close_pos=0.054,
+        hi20x=88.0, lo20x=80.5, volr=1.5, rsi=40.0, chg1=-2.5, close_pos=0.054,
         prev_close=82.0, recent_low_prev=79.5, recent_high_prev=85.0,
         recent_closes=[84.5, 84.0, 83.6, 83.2, 82.8, 82.4, 82.0, 81.5, 81.0, 80.4],
         upper_wick_ratio=0.1, bb_lo=79.0, bb_up=88.0, bb_pctb=10.0, adx=25.0, macd_hist=-0.4,
     )
     t15 = make_tf(
         close=79.9, open=80.5, high=80.7, low=79.8, hi20x=82.0, lo20x=80.2,
-        volr=1.6, volr_prev=1.0, rsi=36.0, chg1=-1.2, close_pos=0.1,
+        volr=1.6, volr_prev=1.0, rsi=40.0, chg1=-1.2, close_pos=0.1,
         bb_lo=79.5, bb_up=82.0, bb_pctb=20.0, adx=24.0, macd_hist=-0.1,
     )
     return {"15m": t15, "1h": t1, "4h": t4, "1d": t1d}
@@ -223,18 +223,18 @@ r = eval_long(tfs=tfs)
 check("롱 과열 컷: 15m RSI 72.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
 
 tfs = short_tfs()
-tfs["15m"]["rsi"] = 31.9
+tfs["15m"]["rsi"] = 37.9
 r = eval_short(tfs=tfs)
-check("숏 과매도 컷: 15m RSI 31.9 < 32 차단", r["status"] != "alert" and "RSI 과매도 (15m" in (r.get("reject") or ""), str(r.get("reject")))
+check("숏 과매도 컷: 15m RSI 37.9 < 38 차단", r["status"] != "alert" and "RSI 과매도 (15m 37.9 < 38)" in (r.get("reject") or ""), str(r.get("reject")))
 tfs = short_tfs()
-tfs["1h"]["rsi"] = 31.0
+tfs["1h"]["rsi"] = 37.9
 r = eval_short(tfs=tfs)
-check("숏 과매도 컷: 1H RSI 31.0 < 32 차단", r["status"] != "alert" and "RSI 과매도 (1H" in (r.get("reject") or ""), str(r.get("reject")))
+check("숏 과매도 컷: 1H RSI 37.9 < 38 차단", r["status"] != "alert" and "RSI 과매도 (1H 37.9 < 38)" in (r.get("reject") or ""), str(r.get("reject")))
 tfs = short_tfs()
-tfs["15m"]["rsi"] = 32.0
-tfs["1h"]["rsi"] = 32.0
+tfs["15m"]["rsi"] = 38.0
+tfs["1h"]["rsi"] = 38.0
 r = eval_short(tfs=tfs)
-check("숏 과매도 컷: 15m·1H RSI 32.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+check("숏 과매도 컷: 15m·1H RSI 38.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
 
 r = eval_short(ctx=make_ctx(mark=80.0, chg24=-5.5, funding_daily_pct=-0.05, funding_apr_pct=-18.25))
 check("숏 스퀴즈 컷: 일간 펀딩비 -0.05% 경계 차단(<=)", r["status"] != "alert" and "음수 펀딩비 과열" in (r.get("reject") or ""), str(r.get("reject")))
