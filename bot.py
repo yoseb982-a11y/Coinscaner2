@@ -2091,6 +2091,11 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     )
     log(f"롱 후보 {len(long_candidates)}종 선정: {', '.join(long_candidates[:15])}{' ...' if len(long_candidates) > 15 else ''}")
     log(f"숏 후보 {len(short_candidates)}종 선정: {', '.join(short_candidates[:15])}{' ...' if len(short_candidates) > 15 else ''}")
+    thin_cut = sum(
+        1 for c in ctxs.values()
+        if not c.get("delisted") and c["mark"] > 0 and c["vol24"] < PERP_VOL_MIN_USD
+    )
+    log(f"저유동성 컷: 선물 24h 거래대금 ${PERP_VOL_MIN_USD:,} 미만 {thin_cut}종 제외")
 
     # 5) 캔들 수집 (롱·숏 후보 합집합 — 중복 종목은 1회만) + 대장 BTC 추세 판정용 BTC 보장
     all_candidates = list(dict.fromkeys(long_candidates + short_candidates))
