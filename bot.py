@@ -104,12 +104,12 @@ TF_SPAN_MS = {
 TF_LABEL = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
 
 # 유동성 3단계 기준 (트랙 B 규칙, 전 종목 공통 적용 — 롱·숏 동일)
-#   제외   : 선물 24h 거래대금 < $1,000,000 (저유동성 휩쏘 컷)
-#   고위험 : 선물 24h 거래대금 $1,000,000 ~ $5,000,000 (또는 현물 유동성 $200,000 미만) → 초기 단타·고위험
+#   제외   : 선물 24h 거래대금 < $3,000,000 (저유동성 휩쏘 컷)
+#   고위험 : 선물 24h 거래대금 $3,000,000 ~ $5,000,000 (또는 현물 유동성 $200,000 미만) → 초기 단타·고위험
 #   일반   : 선물 24h 거래대금 ≥ $5,000,000 또는 현물 유동성 ≥ $200,000
 SPOT_LIQ_EXCLUDE_USD = 50_000
 SPOT_LIQ_NORMAL_USD = 200_000
-PERP_VOL_MIN_USD = 1_000_000       # 선물 24h 거래대금 절대 하한 — 미만은 롱·숏 모두 제외 (휩쏘 방지)
+PERP_VOL_MIN_USD = 3_000_000       # 선물 24h 거래대금 절대 하한 — 미만은 롱·숏 모두 제외 (휩쏘 방지)
 PERP_VOL_NORMAL_USD = 5_000_000    # 선물 24h 거래대금 일반 진입 기준 (기존 $1M → $5M 상향)
 
 # 뉴스 매칭용 한글·영문 별칭(제목에 티커가 없어도 매칭되도록)
@@ -921,7 +921,7 @@ def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None)
         if c.get("delisted") or c["mark"] <= 0:
             continue
         vol = c["vol24"]
-        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $1M 미만은 롱 후보에서도 제외
+        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $3M 미만은 롱 후보에서도 제외
             continue
         chg = c["chg24"]
         spot = fomo_spot_info(name, fomo_by_symbol)
@@ -930,7 +930,7 @@ def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None)
             score += 100
         if vol >= 5_000_000:
             score += 30
-        elif vol >= 1_000_000:
+        elif vol >= 3_000_000:
             score += 20
         if chg >= 8:
             score += 18
@@ -963,7 +963,7 @@ def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols
         if c.get("delisted") or c["mark"] <= 0:
             continue
         vol = c["vol24"]
-        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $1M 미만은 숏 후보에서도 제외
+        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $3M 미만은 숏 후보에서도 제외
             continue
         chg = c["chg24"]
         spot = fomo_spot_info(name, fomo_by_symbol)
@@ -972,7 +972,7 @@ def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols
             score += 100
         if vol >= 5_000_000:
             score += 30
-        elif vol >= 1_000_000:
+        elif vol >= 3_000_000:
             score += 20
         # 하락 방향에 가점 (롱 후보 선정과 대칭)
         if chg <= -8:
@@ -1001,8 +1001,9 @@ def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols
 def evaluate_btc_trend(tfs):
     """대장 BTC의 4H·1H 확정 종가·EMA20·EMA50 배열로 시장 추세를 판정한다.
 
-    - weak (알트 롱 차단)  : 4H·1H 모두 약세 — 종가 < EMA20 또는 EMA20 < EMA50(역배열)
-    - strong (알트 숏 차단): 4H·1H 모두 강세 정배열 — 종가 > EMA20 > EMA50
+    - weak (알트 롱 차단 · 알트 숏 허용): 4H·1H 모두 약세 — 종가 < EMA20 또는 EMA20 < EMA50(역배열)
+    - strong (알트 숏 차단) : 4H·1H 모두 강세 정배열 — 종가 > EMA20 > EMA50
+    - 혼조/중립 (알트 숏 차단): 완전 약세가 확인되지 않은 상태 — 알트 숏은 weak일 때만 허용(block_short = not weak)
     데이터가 부족하면 None을 반환해 필터를 적용하지 않는다(기존 동작 유지).
     """
     t1 = (tfs or {}).get("1h")
@@ -1040,7 +1041,7 @@ def evaluate_btc_trend(tfs):
     return {
         "4h": s4, "1h": s1,
         "weak": weak, "strong": strong, "label": label,
-        "block_long": weak, "block_short": strong,
+        "block_long": weak, "block_short": not weak,
     }
 
 
@@ -1055,17 +1056,15 @@ def btc_trend_summary(btc_trend):
         align = "정배열" if s["bull_align"] else ("역배열" if s["bear_align"] else "-")
         parts.append(f"{label} C ${fmt_price(s['close'])} {pos} EMA20 ${fmt_price(s['ema20'])} ({align})")
     if btc_trend["weak"]:
-        effect = " → 알트 롱 시그널 보류"
-    elif btc_trend["strong"]:
-        effect = " → 역추세 알트 숏 시그널 보류"
+        effect = " → 알트 롱 시그널 보류 · 알트 숏 허용 (BTC 완전 약세)"
     else:
-        effect = " → 방향 제한 없음"
+        effect = " → 알트 롱 허용 · 알트 숏 시그널 보류 (BTC 완전 약세 확인 전까지)"
     return f"BTC {btc_trend['label']} · " + " / ".join(parts) + effect
 
 
 def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long", btc_trend=None):
     """트랙 A/B 별 규칙으로 후보 1종을 판정 (direction: long=롱 / short=숏).
-    btc_trend: evaluate_btc_trend() 결과. BTC 약세면 알트 롱, BTC 강세 정배열이면 알트 숏을 차단한다.
+    btc_trend: evaluate_btc_trend() 결과. BTC 약세면 알트 롱을, 완전 약세(weak)가 아니면(혼조/중립·강세 정배열) 알트 숏을 차단한다.
     status: alert / reject / excluded."""
     direction = "short" if str(direction).lower() == "short" else "long"
     mark = ctx["mark"]
@@ -1085,10 +1084,10 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
     perp_vol = vol24
     spot_liq = spot["liquidity"] if spot else None
 
-    # 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $1M 미만은 롱·숏 모두 제외
+    # 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $3M 미만은 롱·숏 모두 제외
     if perp_vol < PERP_VOL_MIN_USD:
         tier = "excluded"
-        liq_label = "선물 24h 거래대금 $1,000,000 미만 제외 (저유동성 휩쏘 방지)"
+        liq_label = "선물 24h 거래대금 $3,000,000 미만 제외 (저유동성 휩쏘 방지)"
     elif perp_vol >= PERP_VOL_NORMAL_USD or (spot_liq is not None and spot_liq >= SPOT_LIQ_NORMAL_USD):
         tier = "normal"
         liq_label = "일반 진입 가능"
@@ -1131,8 +1130,11 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
         if direction == "long" and btc_trend.get("weak"):
             res["reject"] = "대장 BTC 약세 추세 필터 (4H·1H 모두 종가<EMA20 또는 역배열) — 알트 롱 보류"
             return res
-        if direction == "short" and btc_trend.get("strong"):
-            res["reject"] = "대장 BTC 강세 정배열 필터 (4H·1H 모두 종가>EMA20>EMA50) — 역추세 알트 숏 보류"
+        if direction == "short" and btc_trend.get("block_short"):
+            res["reject"] = (
+                f"대장 BTC 약세 미확인 필터 (BTC {btc_trend.get('label', '혼조/중립')} — 알트 숏은 4H·1H 모두 약세일 때만 허용)"
+                " — 알트 숏 보류"
+            )
             return res
 
     if direction == "short":

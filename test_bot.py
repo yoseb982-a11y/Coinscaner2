@@ -3,9 +3,9 @@
 """Coinscaner2 bot.py 단위 테스트 (네트워크 호출 없음).
 
 검증 항목
-- 대장 BTC 추세 필터: BTC 하락장 알트 롱 차단 / BTC 상승장 역추세 알트 숏 차단 / BTC 자체 시그널 예외
+- 대장 BTC 추세 필터: BTC 하락장 알트 롱 차단 / BTC 완전 약세일 때만 알트 숏 허용(혼조·강세 차단) / BTC 자체 시그널 예외
 - 단기 과열·과매도·음수 펀딩비 컷: 롱 15m RSI > 72, 숏 15m·1H RSI < 38, 숏 일간 펀딩비 <= -0.05%
-- 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $1M 미만 롱·숏 모두 제외 + 유동성 3단계 유지
+- 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $3M 미만 롱·숏 모두 제외 + 유동성 3단계 유지
 - 텔레그램 메시지 포맷·로그 감지 패턴([텔레그램 전송 완료], [🟢 롱], [🔴 숏]) 보존
 
 실행: python test_bot.py
@@ -159,9 +159,9 @@ check("baseline: 트랙 A 숏 타점 정상 포착", res_short_a["status"] == "a
 # ============================================================
 btc_weak = bot.evaluate_btc_trend(btc_weak_tfs())
 btc_strong = bot.evaluate_btc_trend(btc_strong_tfs())
-check("BTC 추세: 약세 판정", btc_weak and btc_weak["weak"] is True and btc_weak["strong"] is False and btc_weak["block_long"] is True,
+check("BTC 추세: 약세 판정 — 알트 롱 차단·알트 숏 허용", btc_weak and btc_weak["weak"] is True and btc_weak["strong"] is False and btc_weak["block_long"] is True and btc_weak["block_short"] is False,
       str(btc_weak))
-check("BTC 추세: 강세 정배열 판정", btc_strong and btc_strong["strong"] is True and btc_strong["weak"] is False and btc_strong["block_short"] is True,
+check("BTC 추세: 강세 정배열 판정 — 알트 숏 차단", btc_strong and btc_strong["strong"] is True and btc_strong["weak"] is False and btc_strong["block_long"] is False and btc_strong["block_short"] is True,
       str(btc_strong))
 
 # 약세 조건은 '종가<EMA20 또는 역배열' — 종가가 EMA20 위여도 역배열이면 약세, 둘 중 한 TF만 약세면 차단 안 함
@@ -177,7 +177,7 @@ half = {
     "1h": make_tf(ema20=115.0, ema50=111.0, close=119.0),    # 강세 정배열
 }
 h2 = bot.evaluate_btc_trend(half)
-check("BTC 추세: 4H·1H 엇갈리면(혼조) 차단 없음", h2 and not h2["weak"] and not h2["strong"], str(h2))
+check("BTC 추세: 4H·1H 엇갈리면(혼조) — 롱 허용·숏 차단(block_short = not weak)", h2 and not h2["weak"] and not h2["strong"] and h2["block_long"] is False and h2["block_short"] is True, str(h2))
 check("BTC 추세: 데이터 부족 시 None", bot.evaluate_btc_trend({"1h": make_tf(), "4h": None}) is None)
 
 # BTC 약세 → 알트 롱 차단
@@ -190,11 +190,19 @@ check("BTC 하락장: 트랙 B 알트 롱도 차단", r["status"] != "alert" and
 r = eval_short(btc_trend=btc_weak)
 check("BTC 하락장: 알트 숏은 허용", r["status"] == "alert", str(r.get("reject")))
 
-# BTC 강세 → 역추세 알트 숏 차단
+# BTC 강세 → 알트 숏 차단 (완전 약세가 아니면 모두 차단)
 r = eval_short(btc_trend=btc_strong)
-check("BTC 상승장: 역추세 알트 숏 시그널 차단", r["status"] != "alert" and "대장 BTC 강세 정배열 필터" in (r.get("reject") or ""), str(r.get("reject")))
+check("BTC 상승장: 알트 숏 시그널 차단", r["status"] != "alert" and "대장 BTC 약세 미확인 필터" in (r.get("reject") or "") and "강세 정배열" in (r.get("reject") or ""), str(r.get("reject")))
 r = eval_short(track="A", btc_trend=btc_strong)
-check("BTC 상승장: 트랙 A 알트 숏도 차단", r["status"] != "alert" and "대장 BTC 강세 정배열" in (r.get("reject") or ""), str(r.get("reject")))
+check("BTC 상승장: 트랙 A 알트 숏도 차단", r["status"] != "alert" and "대장 BTC 약세 미확인 필터" in (r.get("reject") or ""), str(r.get("reject")))
+
+# BTC 혼조/중립 → 알트 숏 차단 (반등 초입 숏 차단)
+r = eval_short(btc_trend=h2)
+check("BTC 혼조/중립: 알트 숏 시그널 차단", r["status"] != "alert" and "대장 BTC 약세 미확인 필터" in (r.get("reject") or "") and "혼조/중립" in (r.get("reject") or ""), str(r.get("reject")))
+r = eval_short(track="A", btc_trend=h2)
+check("BTC 혼조/중립: 트랙 A 알트 숏도 차단", r["status"] != "alert" and "대장 BTC 약세 미확인 필터" in (r.get("reject") or ""), str(r.get("reject")))
+r = eval_long(btc_trend=h2)
+check("BTC 혼조/중립: 알트 롱은 허용", r["status"] == "alert", str(r.get("reject")))
 
 # BTC 강세 → 롱은 허용
 r = eval_long(btc_trend=btc_strong)
@@ -246,36 +254,42 @@ check("숏 스퀴즈 컷: 일간 펀딩비 -0.049% 는 통과", r["status"] == "
 # ============================================================
 # 3) 저유동성 휩쏘 컷 · 유동성 3단계
 # ============================================================
+check("저유동성 상수: PERP_VOL_MIN_USD = $3,000,000", bot.PERP_VOL_MIN_USD == 3_000_000, str(bot.PERP_VOL_MIN_USD))
 r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=999_999.0))
-check("저유동성 컷: 선물 거래대금 $1M 미만 롱 제외", r["status"] == "excluded" and "1,000,000 미만" in (r.get("reject") or ""), str(r.get("reject")))
+check("저유동성 컷: 선물 거래대금 $3M 미만 롱 제외", r["status"] == "excluded" and "3,000,000 미만" in (r.get("reject") or ""), str(r.get("reject")))
+r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=2_999_999.0))
+check("저유동성 컷: 선물 거래대금 $2,999,999 롱 제외(경계 직전)", r["status"] == "excluded" and "3,000,000 미만" in (r.get("reject") or ""), str(r.get("reject")))
 r = eval_short(ctx=make_ctx(mark=80.0, chg24=-5.5, funding_daily_pct=-0.02, vol24=342_000.0))
-check("저유동성 컷: 선물 거래대금 $1M 미만 숏 제외(W 사례)", r["status"] == "excluded" and "1,000,000 미만" in (r.get("reject") or ""), str(r.get("reject")))
+check("저유동성 컷: 선물 거래대금 $3M 미만 숏 제외(W 사례)", r["status"] == "excluded" and "3,000,000 미만" in (r.get("reject") or ""), str(r.get("reject")))
 r = eval_short(ctx=make_ctx(mark=80.0, chg24=-5.5, funding_daily_pct=-0.02, vol24=413_000.0), spot={"liquidity": 5_000_000.0, "chains": ["Solana"]})
-check("저유동성 컷: 현물 유동성 커도 선물 거래대금 < $1M 이면 제외", r["status"] == "excluded" and "1,000,000 미만" in (r.get("reject") or ""), str(r.get("reject")))
+check("저유동성 컷: 현물 유동성 커도 선물 거래대금 < $3M 이면 제외", r["status"] == "excluded" and "3,000,000 미만" in (r.get("reject") or ""), str(r.get("reject")))
 
-r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=1_500_000.0))
-check("유동성 3단계: 선물 $1M~$5M 구간은 초기 단타·고위험(차단 아님)", r["status"] == "alert" and r["tier"] == "high_risk" and "고위험" in r["liq_label"], f"{r['status']} {r['tier']} {r['liq_label']}")
+r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=3_000_000.0))
+check("유동성 3단계: 선물 $3M 경계값은 제외 아님·초기 단타·고위험", r["status"] == "alert" and r["tier"] == "high_risk" and "고위험" in r["liq_label"], f"{r['status']} {r['tier']} {r['liq_label']}")
+r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=3_500_000.0))
+check("유동성 3단계: 선물 $3M~$5M 구간은 초기 단타·고위험(차단 아님)", r["status"] == "alert" and r["tier"] == "high_risk" and "고위험" in r["liq_label"], f"{r['status']} {r['tier']} {r['liq_label']}")
 r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=6_000_000.0))
 check("유동성 3단계: 선물 $5M 이상은 일반 진입", r["status"] == "alert" and r["tier"] == "normal" and r["liq_label"] == "일반 진입 가능", f"{r['tier']} {r['liq_label']}")
-r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=2_000_000.0), spot={"liquidity": 100_000.0, "chains": ["Solana"]})
-check("유동성 3단계: 선물 $1M~$5M·현물 $50K~$200K 는 초기 단타·고위험", r["status"] == "alert" and r["tier"] == "high_risk", f"{r['tier']} {r['liq_label']}")
-r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=2_000_000.0), spot={"liquidity": 30_000.0, "chains": ["Solana"]})
-check("유동성 3단계: 선물 $1M~$5M·현물 $50K 미만은 제외 아닌 초기 단타·고위험", r["status"] == "alert" and r["tier"] == "high_risk" and "현물 유동성 $50,000 미만" in r["liq_label"], f"{r['status']} {r['tier']} {r['liq_label']}")
+r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=3_500_000.0), spot={"liquidity": 100_000.0, "chains": ["Solana"]})
+check("유동성 3단계: 선물 $3M~$5M·현물 $50K~$200K 는 초기 단타·고위험", r["status"] == "alert" and r["tier"] == "high_risk", f"{r['tier']} {r['liq_label']}")
+r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=3_500_000.0), spot={"liquidity": 30_000.0, "chains": ["Solana"]})
+check("유동성 3단계: 선물 $3M~$5M·현물 $50K 미만은 제외 아닌 초기 단타·고위험", r["status"] == "alert" and r["tier"] == "high_risk" and "현물 유동성 $50,000 미만" in r["liq_label"], f"{r['status']} {r['tier']} {r['liq_label']}")
 r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=6_000_000.0), spot={"liquidity": 30_000.0, "chains": ["Solana"]})
 check("유동성 3단계: 선물 $5M 이상이면 현물 유동성과 무관하게 일반 진입", r["status"] == "alert" and r["tier"] == "normal", f"{r['tier']} {r['liq_label']}")
-r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=2_000_000.0), spot={"liquidity": 250_000.0, "chains": ["Solana"]})
+r = eval_long(ctx=make_ctx(mark=116.0, chg24=5.0, vol24=3_500_000.0), spot={"liquidity": 250_000.0, "chains": ["Solana"]})
 check("유동성 3단계: 현물 유동성 $200K 이상이면 일반 진입", r["status"] == "alert" and r["tier"] == "normal", f"{r['tier']} {r['liq_label']}")
 
-# 후보 선정 단계에서도 저유동성($1M 미만) 제외
+# 후보 선정 단계에서도 저유동성($3M 미만) 제외
 ctxs = {
     "THIN": make_ctx(name="THIN", mark=1.0, chg24=12.0, vol24=400_000.0),
+    "LOW": make_ctx(name="LOW", mark=1.0, chg24=-9.0, vol24=2_500_000.0),
     "THICK": make_ctx(name="THICK", mark=1.0, chg24=12.0, vol24=6_000_000.0),
-    "MID": make_ctx(name="MID", mark=1.0, chg24=-9.0, vol24=1_500_000.0),
+    "MID": make_ctx(name="MID", mark=1.0, chg24=-9.0, vol24=3_500_000.0),
 }
 lc, _ = bot.select_candidates(ctxs, [], {}, 50, set())
 sc, _ = bot.select_short_candidates(ctxs, [], {}, 50, set())
-check("후보 선정: 롱 후보에서 $1M 미만 제외", "THIN" not in lc and "THICK" in lc, str(lc))
-check("후보 선정: 숏 후보에서 $1M 미만 제외", "THIN" not in sc and "MID" in sc, str(sc))
+check("후보 선정: 롱 후보에서 $3M 미만 제외", "THIN" not in lc and "LOW" not in lc and "THICK" in lc, str(lc))
+check("후보 선정: 숏 후보에서 $3M 미만 제외", "THIN" not in sc and "LOW" not in sc and "MID" in sc, str(sc))
 
 # ============================================================
 # 4) 메시지 포맷·감지 패턴 보존
@@ -298,9 +312,11 @@ check("시장 요약 함수: btc_trend 인자 지원", "def build_market_summary
 
 # BTC 추세 요약 문자열
 s = bot.btc_trend_summary(btc_weak)
-check("BTC 추세 요약: 약세 → 알트 롱 보류 문구", "약세" in s and "알트 롱 시그널 보류" in s, s)
+check("BTC 추세 요약: 약세 → 알트 롱 보류·알트 숏 허용 문구", "약세" in s and "알트 롱 시그널 보류" in s and "알트 숏 허용" in s, s)
 s = bot.btc_trend_summary(btc_strong)
-check("BTC 추세 요약: 강세 → 역추세 숏 보류 문구", "강세 정배열" in s and "역추세 알트 숏 시그널 보류" in s, s)
+check("BTC 추세 요약: 강세 → 알트 롱 허용·알트 숏 보류 문구", "강세 정배열" in s and "알트 롱 허용" in s and "알트 숏 시그널 보류" in s, s)
+s = bot.btc_trend_summary(h2)
+check("BTC 추세 요약: 혼조/중립 → 알트 롱 허용·알트 숏 보류 문구", "혼조/중립" in s and "알트 롱 허용" in s and "알트 숏 시그널 보류" in s, s)
 ms = bot.build_market_summary({"BTC": make_ctx(mark=94000.0, chg24=-3.0)}, {}, [], btc_trend=btc_weak)
 check("시장 요약: BTC 추세 4H/1H 약세 표기", "BTC 추세 4H 약세 · 1H 약세" in ms, ms)
 
