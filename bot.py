@@ -227,13 +227,13 @@ def get_config():
         "volr_min_B": 1.3,
         "volr_min_A": 0.8,
         "funding_max_daily_pct": 0.10,   # 일간 환산 펀딩비 0.10%/일(=APR 약 36.5%) 초과 시 과열 제외
-        "rsi_max_1h_A": 80.0,
-        "rsi_max_1h_B": 76.0,
-        "rsi_max_4h_A": 82.0,
-        "rsi_max_4h_B": 78.0,
+        "rsi_max_1h_A": 70.0,            # 롱 고점 추격 차단: 1H RSI 70 초과 제외 (기존 80 → 70)
+        "rsi_max_1h_B": 70.0,            # 롱 고점 추격 차단: 1H RSI 70 초과 제외 (기존 76 → 70)
+        "rsi_max_4h_A": 72.0,            # 롱 고점 추격 차단: 4H RSI 72 초과 제외 (기존 82 → 72)
+        "rsi_max_4h_B": 72.0,            # 롱 고점 추격 차단: 4H RSI 72 초과 제외 (기존 78 → 72)
         "rsi_max_15m": 72.0,             # 롱: 15m RSI 72 초과 추격 매수 보류 (기존 85 → 72, 눌림 손절 방지)
-        "max_ema_dist_pct_A": 7.0,       # 1H 종가가 EMA20보다 % 이상 위면 추격 과열
-        "max_ema_dist_pct_B": 9.0,
+        "max_ema_dist_pct_A": 5.0,       # 1H 종가가 EMA20보다 % 이상 위면 추격 과열 (기존 7 → 5)
+        "max_ema_dist_pct_B": 6.0,       # 1H 종가가 EMA20보다 % 이상 위면 추격 과열 (기존 9 → 6)
         # 숏(하락) 판정 기준 — 롱보다 엄격한 과매도·숏 스퀴즈 안전 필터
         "funding_min_daily_pct_short": -0.05,  # 일간 펀딩비 <= -0.05%/일이면 숏 스퀴즈 위험 차단 (기존 -0.15 → -0.05)
         "rsi_min_15m_short": 38.0,   # 15m RSI < 38 → 과매도 바닥 추격 금지 (기존 32 → 38)

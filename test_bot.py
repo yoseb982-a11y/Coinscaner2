@@ -4,6 +4,7 @@
 
 검증 항목
 - 대장 BTC 추세 필터: BTC 하락장 알트 롱 차단 / BTC 완전 약세일 때만 알트 숏 허용(혼조·강세 차단) / BTC 자체 시그널 예외
+- 롱 고점 과열 상한: 1H RSI > 70, 4H RSI > 72, 15m RSI > 72, 1H EMA20 이격 > 6%(트랙 B) / 5%(트랙 A) 차단
 - 단기 과열·과매도·음수 펀딩비 컷: 롱 15m RSI > 72, 숏 15m·1H RSI < 38, 숏 일간 펀딩비 <= -0.05%
 - 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $3M 미만 롱·숏 모두 제외 + 유동성 3단계 유지
 - 텔레그램 메시지 포맷·로그 감지 패턴([텔레그램 전송 완료], [🟢 롱], [🔴 숏]) 보존
@@ -229,6 +230,76 @@ tfs = long_tfs()
 tfs["15m"]["rsi"] = 72.0
 r = eval_long(tfs=tfs)
 check("롱 과열 컷: 15m RSI 72.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+
+# --- 롱 고점 과열 상한 강화 (1H/4H RSI, 1H EMA20 이격) ---
+# 1H RSI: 트랙 A·B 공통 70 초과 차단
+tfs = long_tfs()
+tfs["1h"]["rsi"] = 70.1
+r = eval_long(tfs=tfs, track="A")
+check("롱 과열 컷: 트랙 A 1H RSI 70.1 > 70 차단", r["status"] != "alert" and "RSI 과열 (1H 70.1 > 70)" in (r.get("reject") or ""), str(r.get("reject")))
+tfs = long_tfs()
+tfs["1h"]["rsi"] = 70.0
+r = eval_long(tfs=tfs, track="A")
+check("롱 과열 컷: 트랙 A 1H RSI 70.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+tfs = long_tfs(volr=1.4)
+tfs["1h"]["rsi"] = 70.1
+r = eval_long(tfs=tfs, track="B")
+check("롱 과열 컷: 트랙 B 1H RSI 70.1 > 70 차단", r["status"] != "alert" and "RSI 과열 (1H 70.1 > 70)" in (r.get("reject") or ""), str(r.get("reject")))
+tfs = long_tfs(volr=1.4)
+tfs["1h"]["rsi"] = 70.0
+r = eval_long(tfs=tfs, track="B")
+check("롱 과열 컷: 트랙 B 1H RSI 70.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+tfs = long_tfs()
+tfs["1h"]["rsi"] = 73.6
+r = eval_long(tfs=tfs)
+check("롱 과열 컷: 1H RSI 73.6(LIT 사례) 차단", r["status"] != "alert" and "RSI 과열 (1H" in (r.get("reject") or ""), str(r.get("reject")))
+
+# 4H RSI: 트랙 A·B 공통 72 초과 차단
+tfs = long_tfs()
+tfs["4h"]["rsi"] = 72.1
+r = eval_long(tfs=tfs, track="A")
+check("롱 과열 컷: 트랙 A 4H RSI 72.1 > 72 차단", r["status"] != "alert" and "RSI 과열 (4H 72.1 > 72)" in (r.get("reject") or ""), str(r.get("reject")))
+tfs = long_tfs()
+tfs["4h"]["rsi"] = 72.0
+r = eval_long(tfs=tfs, track="A")
+check("롱 과열 컷: 트랙 A 4H RSI 72.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+tfs = long_tfs(volr=1.4)
+tfs["4h"]["rsi"] = 72.1
+r = eval_long(tfs=tfs, track="B")
+check("롱 과열 컷: 트랙 B 4H RSI 72.1 > 72 차단", r["status"] != "alert" and "RSI 과열 (4H 72.1 > 72)" in (r.get("reject") or ""), str(r.get("reject")))
+tfs = long_tfs(volr=1.4)
+tfs["4h"]["rsi"] = 72.0
+r = eval_long(tfs=tfs, track="B")
+check("롱 과열 컷: 트랙 B 4H RSI 72.0 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+
+# 1H EMA20 이격: 트랙 A 5% 초과 / 트랙 B 6% 초과 차단
+tfs = long_tfs()
+tfs["1h"]["close"] = round(tfs["1h"]["ema20"] * 1.0501, 4)   # +5.01%
+r = eval_long(tfs=tfs, track="A")
+check("롱 이격 컷: 트랙 A 1H EMA20 이격 +5.01% 차단", r["status"] != "alert" and "1H EMA20 이격 과다" in (r.get("reject") or "") and "> 5.0%" in (r.get("reject") or ""), str(r.get("reject")))
+tfs = long_tfs()
+tfs["1h"]["close"] = round(tfs["1h"]["ema20"] * 1.0499, 4)    # +4.99%
+r = eval_long(tfs=tfs, track="A")
+check("롱 이격 컷: 트랙 A 1H EMA20 이격 +4.99% 경계 아래는 통과", r["status"] == "alert", str(r.get("reject")))
+tfs = long_tfs(volr=1.4)
+tfs["1h"]["close"] = round(tfs["1h"]["ema20"] * 1.0601, 4)   # +6.01%
+r = eval_long(tfs=tfs, track="B")
+check("롱 이격 컷: 트랙 B 1H EMA20 이격 +6.01% 차단", r["status"] != "alert" and "1H EMA20 이격 과다" in (r.get("reject") or "") and "> 6.0%" in (r.get("reject") or ""), str(r.get("reject")))
+tfs = long_tfs(volr=1.4)
+tfs["1h"]["close"] = round(tfs["1h"]["ema20"] * 1.0599, 4)    # +5.99%
+r = eval_long(tfs=tfs, track="B")
+check("롱 이격 컷: 트랙 B 1H EMA20 이격 +5.99% 경계 아래는 통과", r["status"] == "alert", str(r.get("reject")))
+
+# 설정값 자체도 조여진 값인지 확인
+check("과열 상한 설정: 1H RSI 70 / 4H RSI 72 / EMA 이격 5%·6% / 15m RSI 72",
+      (BASE_CFG["rsi_max_1h_A"], BASE_CFG["rsi_max_1h_B"], BASE_CFG["rsi_max_4h_A"], BASE_CFG["rsi_max_4h_B"],
+       BASE_CFG["max_ema_dist_pct_A"], BASE_CFG["max_ema_dist_pct_B"], BASE_CFG["rsi_max_15m"])
+      == (70.0, 70.0, 72.0, 72.0, 5.0, 6.0, 72.0),
+      str([BASE_CFG[k] for k in ("rsi_max_1h_A", "rsi_max_1h_B", "rsi_max_4h_A", "rsi_max_4h_B", "max_ema_dist_pct_A", "max_ema_dist_pct_B", "rsi_max_15m")]))
+check("숏 필터·유동성 컷 유지: 숏 RSI 하한 38·38·22, 유동성 $3M",
+      (BASE_CFG["rsi_min_15m_short"], BASE_CFG["rsi_min_1h_short"], BASE_CFG["rsi_min_4h_short"], bot.PERP_VOL_MIN_USD)
+      == (38.0, 38.0, 22.0, 3_000_000),
+      str([BASE_CFG[k] for k in ("rsi_min_15m_short", "rsi_min_1h_short", "rsi_min_4h_short")]))
 
 tfs = short_tfs()
 tfs["15m"]["rsi"] = 37.9
