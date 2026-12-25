@@ -234,6 +234,8 @@ def get_config():
         "rsi_max_15m": 72.0,             # 롱: 15m RSI 72 초과 추격 매수 보류 (기존 85 → 72, 눌림 손절 방지)
         "max_ema_dist_pct_A": 5.0,       # 1H 종가가 EMA20보다 % 이상 위면 추격 과열 (기존 7 → 5)
         "max_ema_dist_pct_B": 6.0,       # 1H 종가가 EMA20보다 % 이상 위면 추격 과열 (기존 9 → 6)
+        # 신규 상장·캔들 부족 안전장치: 1H·4H 확정 마감봉이 이 봉수 미만이면 EMA 판정 자체를 제외 (롱·숏 공통)
+        "min_bars_ema": 100,
         # 숏(하락) 판정 기준 — 롱보다 엄격한 과매도·숏 스퀴즈 안전 필터
         "funding_min_daily_pct_short": -0.05,  # 일간 펀딩비 <= -0.05%/일이면 숏 스퀴즈 위험 차단 (기존 -0.15 → -0.05)
         "rsi_min_15m_short": 38.0,   # 15m RSI < 38 → 과매도 바닥 추격 금지 (기존 32 → 38)
@@ -825,6 +827,7 @@ def analyze_tf(candles):
 
     return {
         "n": n,
+        "bars": n,  # 확정 마감봉 개수 — 신규 상장·캔들 부족(100봉 미만) 안전장치에서 사용
         "open": opens[-1],
         "close": closes[-1],
         "high": highs[-1],
@@ -1062,6 +1065,24 @@ def btc_trend_summary(btc_trend):
     return f"BTC {btc_trend['label']} · " + " / ".join(parts) + effect
 
 
+def check_min_bars(tfs, cfg):
+    """1H·4H 확정 마감봉이 cfg['min_bars_ema'](기본 100) 미만인지 검사한다.
+    반환: (부족 여부, 1H 봉수, 4H 봉수). bars 키가 없는 구형 지표 dict 항목은 검사하지 않는다."""
+    min_bars = int(cfg.get("min_bars_ema", 100))
+    t1 = tfs.get("1h") or {}
+    t4 = tfs.get("4h") or {}
+    b1 = t1.get("bars")
+    b4 = t4.get("bars")
+    insufficient = (b1 is not None and b1 < min_bars) or (b4 is not None and b4 < min_bars)
+    return insufficient, b1, b4
+
+
+def min_bars_reject_text(n1, n4, min_bars):
+    s1 = str(n1) if n1 is not None else "-"
+    s4 = str(n4) if n4 is not None else "-"
+    return f"신규 상장·캔들 부족 (1H {s1}봉 / 4H {s4}봉 < {min_bars}봉) — EMA 판정 제외"
+
+
 def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long", btc_trend=None):
     """트랙 A/B 별 규칙으로 후보 1종을 판정 (direction: long=롱 / short=숏).
     btc_trend: evaluate_btc_trend() 결과. BTC 약세면 알트 롱을, 완전 약세(weak)가 아니면(혼조/중립·강세 정배열) 알트 숏을 차단한다.
@@ -1123,6 +1144,12 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
     res["metrics"] = {"15m": t15, "1h": t1, "4h": t4, "1d": t1d}
     if not t1 or not t4:
         res["reject"] = "확정 캔들 데이터 부족"
+        return res
+
+    # ---- 신규 상장·캔들 부족 안전장치 (1H·4H 100봉 미만 EMA 판정 제외 · 롱·숏 공통) ----
+    bars_short, n1, n4 = check_min_bars(tfs, cfg)
+    if bars_short:
+        res["reject"] = min_bars_reject_text(n1, n4, int(cfg.get("min_bars_ema", 100)))
         return res
 
     # ---- 대장 BTC 추세 필터 (역추세 진입 차단 · BTC 자체 시그널은 예외) ----
@@ -1330,6 +1357,12 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
     t1 = tfs.get("1h")
     t4 = tfs.get("4h")
     t1d = tfs.get("1d")
+
+    # ---- 신규 상장·캔들 부족 안전장치 (1H·4H 100봉 미만 EMA 판정 제외) ----
+    bars_short, n1, n4 = check_min_bars(tfs, cfg)
+    if bars_short:
+        res["reject"] = min_bars_reject_text(n1, n4, int(cfg.get("min_bars_ema", 100)))
+        return res
 
     # 숏은 Hyperliquid Perps(선물)에서만 진입 가능 — 현물 전용 토큰 제외
     res["market_type"] = "[Perps 선물]"
@@ -1789,7 +1822,10 @@ def build_ai_prompt(alert):
         tf = m.get(key)
         if not tf:
             continue
-        ema = "EMA20>EMA50" if (tf.get("ema50") is not None and tf["ema20"] > tf["ema50"]) else "EMA20<EMA50"
+        if tf.get("ema50") is None:
+            ema = "EMA50 데이터 부족"
+        else:
+            ema = "EMA20>EMA50" if tf["ema20"] > tf["ema50"] else "EMA20<EMA50"
         e50 = f"${fmt_price(tf['ema50'])}" if tf.get("ema50") is not None else "n/a"
         rsi_s = f"{tf['rsi']:.1f}" if tf.get("rsi") is not None else "-"
         bb_s = f"${fmt_price(tf['bb_lo'])}~${fmt_price(tf['bb_up'])}" if tf.get("bb_up") is not None else "n/a"
@@ -2156,6 +2192,11 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     for ticker in short_candidates:
         _evaluate(ticker, "short")
 
+    bars_cut = sum(
+        1 for r in rejects
+        if (r.get("reject") or "").startswith("신규 상장·캔들 부족")
+    )
+
     alerts.sort(key=lambda a: -a["score"])
     long_alerts = [a for a in alerts if a.get("direction") != "short"]
     short_alerts = [a for a in alerts if a.get("direction") == "short"]
@@ -2247,6 +2288,7 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         "long_alerts": len(long_alerts),
         "short_alerts": len(short_alerts),
         "notified": len(notified_records),
+        "bars_cut": bars_cut,
         "btc_trend": (btc_trend or {}).get("label"),
     }
     if dry_run:
@@ -2260,6 +2302,8 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         f"진입 타점 롱 {len(long_alerts)}종 / 숏 {len(short_alerts)}종 · "
         f"알림 {'예정 ' if dry_run else ''}{len(notified_records)}종"
     )
+    if bars_cut:
+        log(f"캔들 {cfg.get('min_bars_ema', 100)}봉 미만 EMA 판정 제외: {bars_cut}건 (1H·4H 확정 마감봉 부족)")
     if reject_counter:
         top = reject_counter.most_common(6)
         log("제외 사유 상위: " + " | ".join(f"{k} {v}종" for k, v in top))

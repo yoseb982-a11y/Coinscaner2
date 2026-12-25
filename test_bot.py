@@ -31,7 +31,7 @@ def check(name, cond, detail=""):
 
 def make_tf(**kw):
     base = dict(
-        n=260, open=100.0, close=100.0, high=101.0, low=99.0, volume=1000.0,
+        n=260, bars=260, open=100.0, close=100.0, high=101.0, low=99.0, volume=1000.0,
         prev_close=100.0, ema20=100.0, ema50=100.0, rsi=50.0,
         macd_hist=0.0, macd_hist_prev=0.0, macd_line=0.0, macd_signal=0.0,
         bb_mid=100.0, bb_up=105.0, bb_lo=95.0, bb_pctb=50.0, bb_bw=10.0,
@@ -361,6 +361,81 @@ lc, _ = bot.select_candidates(ctxs, [], {}, 50, set())
 sc, _ = bot.select_short_candidates(ctxs, [], {}, 50, set())
 check("후보 선정: 롱 후보에서 $3M 미만 제외", "THIN" not in lc and "LOW" not in lc and "THICK" in lc, str(lc))
 check("후보 선정: 숏 후보에서 $3M 미만 제외", "THIN" not in sc and "LOW" not in sc and "MID" in sc, str(sc))
+
+# ============================================================
+# 3-1) 신규 상장·캔들 100봉 미만 안전장치 (1H·4H)
+# ============================================================
+check("캔들 부족 설정: min_bars_ema = 100", BASE_CFG.get("min_bars_ema") == 100, str(BASE_CFG.get("min_bars_ema")))
+
+# analyze_tf 반환에 확정 마감봉 개수(bars)가 담긴다
+def _synth_candles(count):
+    out = []
+    for i in range(count):
+        px = 100.0 + i * 0.1
+        out.append({"t": i * 60000, "T": (i + 1) * 60000, "o": px, "h": px + 0.5, "l": px - 0.5, "c": px + 0.05, "v": 1000.0 + i})
+    return out
+
+tf120 = bot.analyze_tf(_synth_candles(120))
+check("analyze_tf: bars = 확정 마감봉 개수(120봉)", tf120 is not None and tf120.get("bars") == 120 and tf120.get("n") == 120, str(tf120 and tf120.get("bars")))
+check("analyze_tf: 21봉은 None(기존 최소 22봉 유지)", bot.analyze_tf(_synth_candles(21)) is None)
+
+# 롱: 1H·4H 99봉이면 차단, 100봉이면 통과
+tfs = long_tfs()
+tfs["1h"]["bars"] = 99
+tfs["1h"]["n"] = 99
+r = eval_long(tfs=tfs)
+check("캔들 부족 롱: 1H 99봉(4H 260봉) 차단",
+      r["status"] != "alert" and r.get("reject") == "신규 상장·캔들 부족 (1H 99봉 / 4H 260봉 < 100봉) — EMA 판정 제외", str(r.get("reject")))
+tfs = long_tfs()
+tfs["4h"]["bars"] = 99
+tfs["4h"]["n"] = 99
+r = eval_long(tfs=tfs)
+check("캔들 부족 롱: 4H 99봉(1H 260봉) 차단",
+      r["status"] != "alert" and r.get("reject") == "신규 상장·캔들 부족 (1H 260봉 / 4H 99봉 < 100봉) — EMA 판정 제외", str(r.get("reject")))
+tfs = long_tfs()
+tfs["1h"]["bars"] = 99
+tfs["4h"]["bars"] = 99
+r = eval_long(tfs=tfs, track="B")
+check("캔들 부족 롱: 트랙 B도 1H·4H 99봉 차단",
+      r["status"] != "alert" and r.get("reject") == "신규 상장·캔들 부족 (1H 99봉 / 4H 99봉 < 100봉) — EMA 판정 제외", str(r.get("reject")))
+tfs = long_tfs()
+tfs["1h"]["bars"] = 100
+tfs["4h"]["bars"] = 100
+r = eval_long(tfs=tfs)
+check("캔들 부족 롱: 1H·4H 100봉 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+
+# 숏: 1H·4H 99봉이면 차단, 100봉이면 통과
+tfs = short_tfs()
+tfs["1h"]["bars"] = 99
+tfs["1h"]["n"] = 99
+r = eval_short(tfs=tfs)
+check("캔들 부족 숏: 1H 99봉(4H 260봉) 차단",
+      r["status"] != "alert" and r.get("reject") == "신규 상장·캔들 부족 (1H 99봉 / 4H 260봉 < 100봉) — EMA 판정 제외", str(r.get("reject")))
+tfs = short_tfs()
+tfs["4h"]["bars"] = 99
+tfs["4h"]["n"] = 99
+r = eval_short(tfs=tfs, track="A")
+check("캔들 부족 숏: 4H 99봉(1H 260봉) 차단",
+      r["status"] != "alert" and r.get("reject") == "신규 상장·캔들 부족 (1H 260봉 / 4H 99봉 < 100봉) — EMA 판정 제외", str(r.get("reject")))
+tfs = short_tfs()
+tfs["1h"]["bars"] = 100
+tfs["4h"]["bars"] = 100
+r = eval_short(tfs=tfs)
+check("캔들 부족 숏: 1H·4H 100봉 경계값은 통과", r["status"] == "alert", str(r.get("reject")))
+
+# bars 키가 없는 구형 지표 dict는 차단하지 않는다(하위 호환)
+tfs = long_tfs()
+tfs["1h"].pop("bars", None)
+tfs["4h"].pop("bars", None)
+r = eval_long(tfs=tfs)
+check("캔들 부족: bars 키 없는 구형 dict는 기존처럼 통과", r["status"] == "alert", str(r.get("reject")))
+
+# AI 프롬프트: EMA50 데이터가 없을 때 'EMA20<EMA50'으로 표기하지 않는다
+alert_no_e50 = finish_alert(eval_long())
+alert_no_e50["metrics"]["1d"]["ema50"] = None
+prompt_txt = bot.build_ai_prompt(alert_no_e50)
+check("AI 프롬프트: EMA50 없으면 'EMA50 데이터 부족' 표기", "EMA50 데이터 부족" in prompt_txt and "EMA50 n/a (EMA20<EMA50)" not in prompt_txt,
+      [ln for ln in prompt_txt.splitlines() if "EMA50" in ln][:2])
 
 # ============================================================
 # 4) 메시지 포맷·감지 패턴 보존
