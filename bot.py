@@ -915,16 +915,17 @@ def round_level(price):
 # ============================================================
 # 후보 선정 · 판정
 # ============================================================
-def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None):
+def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None, min_vol_usd=None):
     if major_symbols is None:
         major_symbols = get_config()["major_symbols"]
+    vol_floor = PERP_VOL_MIN_USD if min_vol_usd is None else min_vol_usd
     trending_syms = {t["symbol"] for t in trending if t.get("symbol")}
     scored = []
     for name, c in ctxs.items():
         if c.get("delisted") or c["mark"] <= 0:
             continue
         vol = c["vol24"]
-        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $3M 미만은 롱 후보에서도 제외
+        if vol < vol_floor:   # 저유동성 휩쏘 컷 — 기본 $3M 미만은 롱 후보에서도 제외
             continue
         chg = c["chg24"]
         spot = fomo_spot_info(name, fomo_by_symbol)
@@ -956,17 +957,18 @@ def select_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None)
     return [n for _, n in scored[:max_n]], trending_syms
 
 
-def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None):
+def select_short_candidates(ctxs, trending, fomo_by_symbol, max_n, major_symbols=None, min_vol_usd=None):
     """숏(하락) 후보 선정 — ctxs(Hyperliquid Perps)만 대상으로 하여 현물 전용 토큰은 제외된다."""
     if major_symbols is None:
         major_symbols = get_config()["major_symbols"]
+    vol_floor = PERP_VOL_MIN_USD if min_vol_usd is None else min_vol_usd
     trending_syms = {t["symbol"] for t in trending if t.get("symbol")}
     scored = []
     for name, c in ctxs.items():
         if c.get("delisted") or c["mark"] <= 0:
             continue
         vol = c["vol24"]
-        if vol < PERP_VOL_MIN_USD:   # 저유동성 휩쏘 컷 — $3M 미만은 숏 후보에서도 제외
+        if vol < vol_floor:   # 저유동성 휩쏘 컷 — 기본 $3M 미만은 숏 후보에서도 제외
             continue
         chg = c["chg24"]
         spot = fomo_spot_info(name, fomo_by_symbol)
@@ -1083,9 +1085,89 @@ def min_bars_reject_text(n1, n4, min_bars):
     return f"신규 상장·캔들 부족 (1H {s1}봉 / 4H {s4}봉 < {min_bars}봉) — EMA 판정 제외"
 
 
-def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long", btc_trend=None):
+# ============================================================
+# A/B 그림자 비교 (#3·#5 이전 기준 재판정 · 로그 전용 · 실전 알림/필터 무영향)
+# ============================================================
+SHADOW_OLD_VOL_MIN_USD = 1_000_000   # #3 이전 선물 24h 거래대금 하한 ($1M)
+SHADOW_OLD_CAPS = {                  # #5 이전 롱 고점 과열 상한
+    "rsi_max_1h_A": 80.0, "rsi_max_1h_B": 76.0,
+    "rsi_max_4h_A": 82.0, "rsi_max_4h_B": 78.0,
+    "max_ema_dist_pct_A": 7.0, "max_ema_dist_pct_B": 9.0,
+}
+
+
+def build_shadow_old_cfg(cfg):
+    """#3·#5 이전(개선 전) 과열 상한을 적용한 그림자 전용 설정 복사본을 반환한다."""
+    old_cfg = dict(cfg)
+    old_cfg.update(SHADOW_OLD_CAPS)
+    return old_cfg
+
+
+def build_shadow_old_btc_trend(btc_trend):
+    """#3 이전 숏 BTC 필터 재현: block_short = strong (BTC 강세 정배열일 때만 알트 숏 차단)."""
+    if not btc_trend:
+        return None
+    old = dict(btc_trend)
+    old["block_short"] = bool(btc_trend.get("strong"))
+    return old
+
+
+def _shadow_old_reason(live_res, ticker, direction, ctx, btc_trend):
+    """실전 판정을 막은 사유가 #3·#5 변경점 중 어느 것인지 돌려준다. 해당 없으면 None."""
+    reject = live_res.get("reject") or ""
+    if live_res.get("status") == "excluded" or (ctx.get("vol24") or 0) < PERP_VOL_MIN_USD:
+        return "vol_1m_3m"
+    if direction == "short":
+        if (
+            btc_trend and not btc_trend.get("weak") and not btc_trend.get("strong")
+            and str(ticker).upper() != "BTC" and "대장 BTC 약세 미확인 필터" in reject
+        ):
+            return "short_mixed"
+        return None
+    if reject.startswith("RSI 과열 (1H"):
+        return "rsi_1h_70_80"
+    if reject.startswith("RSI 과열 (4H"):
+        return "rsi_4h_72_82"
+    if reject.startswith("1H EMA20 이격 과다"):
+        return "ema_dist"
+    return None
+
+
+def evaluate_shadow_old(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long", btc_trend=None, live_res=None):
+    """#3·#5 이전 기준(그림자)으로 후보 1종을 재판정한다. 읽기 전용 — 알림·상태·실전 판정에 쓰지 않는다.
+    실전(live)에서는 탈락했지만 이전 기준으로는 통과하는 후보만 dict로 반환한다."""
+    direction = "short" if str(direction).lower() == "short" else "long"
+    if live_res is None:
+        live_res = evaluate_candidate(
+            ticker, track, ctx, tfs, spot, trending_syms, cfg,
+            direction=direction, btc_trend=btc_trend,
+        )
+    if live_res.get("status") == "alert":
+        return None
+    reason = _shadow_old_reason(live_res, ticker, direction, ctx, btc_trend)
+    if not reason:
+        return None
+    old_res = evaluate_candidate(
+        ticker, track, ctx, tfs, spot, trending_syms, build_shadow_old_cfg(cfg),
+        direction=direction, btc_trend=build_shadow_old_btc_trend(btc_trend),
+        vol_min_usd=SHADOW_OLD_VOL_MIN_USD,
+    )
+    if old_res.get("status") != "alert":
+        return None
+    return {
+        "symbol": ticker,
+        "side": "SHORT" if direction == "short" else "LONG",
+        "price": ctx.get("mark", live_res.get("price")),
+        "reason": reason,
+        "track": track,
+        "btc_label": ((btc_trend or {}).get("label") or "데이터 부족"),
+    }
+
+
+def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direction="long", btc_trend=None, vol_min_usd=None):
     """트랙 A/B 별 규칙으로 후보 1종을 판정 (direction: long=롱 / short=숏).
     btc_trend: evaluate_btc_trend() 결과. BTC 약세면 알트 롱을, 완전 약세(weak)가 아니면(혼조/중립·강세 정배열) 알트 숏을 차단한다.
+    vol_min_usd: 유동성 하한 override (A/B 그림자 재판정 전용 · 실전 호출은 기본값 PERP_VOL_MIN_USD).
     status: alert / reject / excluded."""
     direction = "short" if str(direction).lower() == "short" else "long"
     mark = ctx["mark"]
@@ -1106,9 +1188,11 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
     spot_liq = spot["liquidity"] if spot else None
 
     # 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $3M 미만은 롱·숏 모두 제외
-    if perp_vol < PERP_VOL_MIN_USD:
+    # (vol_min_usd는 A/B 그림자 재판정 전용 — 실전 호출은 항상 PERP_VOL_MIN_USD)
+    vol_floor = PERP_VOL_MIN_USD if vol_min_usd is None else vol_min_usd
+    if perp_vol < vol_floor:
         tier = "excluded"
-        liq_label = "선물 24h 거래대금 $3,000,000 미만 제외 (저유동성 휩쏘 방지)"
+        liq_label = f"선물 24h 거래대금 ${vol_floor:,.0f} 미만 제외 (저유동성 휩쏘 방지)"
     elif perp_vol >= PERP_VOL_NORMAL_USD or (spot_liq is not None and spot_liq >= SPOT_LIQ_NORMAL_USD):
         tier = "normal"
         liq_label = "일반 진입 가능"
@@ -2125,8 +2209,27 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     short_candidates, _ = select_short_candidates(
         ctxs, trending, fomo_by_symbol, cfg["max_scan_coins"], cfg["major_symbols"]
     )
+    # A/B 그림자(#3 이전 $1M 유동성 하한): 실전 $3M 컷에서 빠진 $1M~$3M 종목만 별도로 추린다
+    # (로그 비교용 · 실전 후보/알림/state 집계에는 넣지 않음)
+    shadow_old_long_pool, _ = select_candidates(
+        ctxs, trending, fomo_by_symbol, cfg["max_scan_coins"], cfg["major_symbols"],
+        min_vol_usd=SHADOW_OLD_VOL_MIN_USD,
+    )
+    shadow_old_short_pool, _ = select_short_candidates(
+        ctxs, trending, fomo_by_symbol, cfg["max_scan_coins"], cfg["major_symbols"],
+        min_vol_usd=SHADOW_OLD_VOL_MIN_USD,
+    )
+    shadow_extra_long = [
+        s for s in shadow_old_long_pool
+        if s not in long_candidates and SHADOW_OLD_VOL_MIN_USD <= ctxs[s]["vol24"] < PERP_VOL_MIN_USD
+    ]
+    shadow_extra_short = [
+        s for s in shadow_old_short_pool
+        if s not in short_candidates and SHADOW_OLD_VOL_MIN_USD <= ctxs[s]["vol24"] < PERP_VOL_MIN_USD
+    ]
     log(f"롱 후보 {len(long_candidates)}종 선정: {', '.join(long_candidates[:15])}{' ...' if len(long_candidates) > 15 else ''}")
     log(f"숏 후보 {len(short_candidates)}종 선정: {', '.join(short_candidates[:15])}{' ...' if len(short_candidates) > 15 else ''}")
+    log(f"A/B 그림자 유동성($1M~$3M) 추가 후보: 롱 {len(shadow_extra_long)}종 · 숏 {len(shadow_extra_short)}종 (로그 전용)")
     thin_cut = sum(
         1 for c in ctxs.values()
         if not c.get("delisted") and c["mark"] > 0 and c["vol24"] < PERP_VOL_MIN_USD
@@ -2135,7 +2238,8 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
 
     # 5) 캔들 수집 (롱·숏 후보 합집합 — 중복 종목은 1회만) + 대장 BTC 추세 판정용 BTC 보장
     all_candidates = list(dict.fromkeys(long_candidates + short_candidates))
-    fetch_tickers = list(all_candidates)
+    shadow_extra = list(dict.fromkeys(shadow_extra_long + shadow_extra_short))
+    fetch_tickers = list(dict.fromkeys(all_candidates + shadow_extra))
     if "BTC" in ctxs and "BTC" not in fetch_tickers:
         fetch_tickers.append("BTC")
     t0 = time.time()
@@ -2186,11 +2290,32 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
             rejects.append(res)
         if verbose or dry_run:
             print("   " + compact_debug_line(res), flush=True)
+        return res
+
+    shadow_old_hits = []
+
+    def _shadow_check(ticker, direction, live_res=None):
+        """#3·#5 이전 기준 그림자 재판정 — 통과 시 [SHADOW_OLD] JSON 한 줄만 stdout에 남긴다."""
+        track = live_res.get("track") if live_res else ("A" if ticker in cfg["major_symbols"] else "B")
+        payload = evaluate_shadow_old(
+            ticker, track, ctxs[ticker], _tfs_for(ticker),
+            fomo_spot_info(ticker, fomo_by_symbol), trending_syms, cfg,
+            direction=direction, btc_trend=btc_trend, live_res=live_res,
+        )
+        if payload:
+            shadow_old_hits.append(payload)
+            print("[SHADOW_OLD] " + json.dumps(payload, ensure_ascii=False), flush=True)
+        return payload
 
     for ticker in long_candidates:
-        _evaluate(ticker, "long")
+        _shadow_check(ticker, "long", _evaluate(ticker, "long"))
     for ticker in short_candidates:
-        _evaluate(ticker, "short")
+        _shadow_check(ticker, "short", _evaluate(ticker, "short"))
+    # $1M~$3M 구간(#3 이전 유동성 하한) — 실전 판정/알림에 넣지 않고 그림자 로그만 비교
+    for ticker in shadow_extra_long:
+        _shadow_check(ticker, "long")
+    for ticker in shadow_extra_short:
+        _shadow_check(ticker, "short")
 
     bars_cut = sum(
         1 for r in rejects
@@ -2307,6 +2432,7 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     if reject_counter:
         top = reject_counter.most_common(6)
         log("제외 사유 상위: " + " | ".join(f"{k} {v}종" for k, v in top))
+    log(f"A/B 그림자(#3·#5 이전 기준) 통과 {len(shadow_old_hits)}종 — 로그 전용(텔레그램 알림 없음)")
     for a in alerts:
         if a.get("skipped"):
             log(f"  - {a['tag']} {a['ticker']}: 진입 타점 포착이지만 {a['skipped']}")

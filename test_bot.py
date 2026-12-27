@@ -466,6 +466,159 @@ check("BTC 추세 요약: 혼조/중립 → 알트 롱 허용·알트 숏 보류
 ms = bot.build_market_summary({"BTC": make_ctx(mark=94000.0, chg24=-3.0)}, {}, [], btc_trend=btc_weak)
 check("시장 요약: BTC 추세 4H/1H 약세 표기", "BTC 추세 4H 약세 · 1H 약세" in ms, ms)
 
+# ============================================================
+# 5) A/B 그림자 비교 (#3·#5 이전 기준 · 로그 전용)
+# ============================================================
+import json as _json
+
+sh_old_cfg = bot.build_shadow_old_cfg(BASE_CFG)
+check("그림자 설정: 이전 상한 1H RSI 80/76 · 4H RSI 82/78 · EMA 이격 7%/9%",
+      (sh_old_cfg["rsi_max_1h_A"], sh_old_cfg["rsi_max_1h_B"], sh_old_cfg["rsi_max_4h_A"], sh_old_cfg["rsi_max_4h_B"],
+       sh_old_cfg["max_ema_dist_pct_A"], sh_old_cfg["max_ema_dist_pct_B"])
+      == (80.0, 76.0, 82.0, 78.0, 7.0, 9.0),
+      str([sh_old_cfg[k] for k in bot.SHADOW_OLD_CAPS]))
+check("그림자 설정: 실전 cfg 원본은 변경되지 않음(70/70/72/72/5/6)",
+      (BASE_CFG["rsi_max_1h_A"], BASE_CFG["rsi_max_1h_B"], BASE_CFG["rsi_max_4h_A"], BASE_CFG["rsi_max_4h_B"],
+       BASE_CFG["max_ema_dist_pct_A"], BASE_CFG["max_ema_dist_pct_B"])
+      == (70.0, 70.0, 72.0, 72.0, 5.0, 6.0))
+check("그림자 유동성 상수: 이전 $1M 하한, 실전 $3M 유지",
+      bot.SHADOW_OLD_VOL_MIN_USD == 1_000_000 and bot.PERP_VOL_MIN_USD == 3_000_000,
+      f"{bot.SHADOW_OLD_VOL_MIN_USD} {bot.PERP_VOL_MIN_USD}")
+
+# 이전 숏 BTC 필터: block_short = strong
+sh_btc_mixed_old = bot.build_shadow_old_btc_trend(h2)
+check("그림자 BTC 추세: 혼조/중립이면 이전 기준 숏 허용(block_short=False)",
+      sh_btc_mixed_old and sh_btc_mixed_old["block_short"] is False and sh_btc_mixed_old["block_long"] is False, str(sh_btc_mixed_old))
+sh_btc_strong_old = bot.build_shadow_old_btc_trend(btc_strong)
+check("그림자 BTC 추세: 강세 정배열이면 이전 기준도 숏 차단(block_short=True)",
+      sh_btc_strong_old and sh_btc_strong_old["block_short"] is True, str(sh_btc_strong_old))
+sh_btc_weak_old = bot.build_shadow_old_btc_trend(btc_weak)
+check("그림자 BTC 추세: 약세면 숏 허용(block_short=False)", sh_btc_weak_old and sh_btc_weak_old["block_short"] is False, str(sh_btc_weak_old))
+check("그림자 BTC 추세: None은 None", bot.build_shadow_old_btc_trend(None) is None)
+check("그림자 BTC 추세: 원본 dict의 block_short는 변경하지 않음",
+      h2["block_short"] is True and btc_strong["block_short"] is True and sh_btc_mixed_old["block_short"] is False)
+
+SHADOW_KEYS = {"symbol", "side", "price", "reason", "track", "btc_label"}
+
+
+def shadow_long(tfs=None, ctx=None, track="A", ticker="SHL", btc_trend=None):
+    tfs = tfs or long_tfs()
+    ctx = ctx or make_ctx(mark=116.0, chg24=5.0)
+    return bot.evaluate_shadow_old(ticker, track, ctx, tfs, None, set(), BASE_CFG, "long", btc_trend)
+
+
+def shadow_short(tfs=None, ctx=None, track="B", ticker="SHS", btc_trend=None):
+    tfs = tfs or short_tfs()
+    ctx = ctx or make_ctx(mark=80.0, chg24=-5.5, funding_daily_pct=-0.02, funding_apr_pct=-7.3, oi_usd=2_000_000.0)
+    return bot.evaluate_shadow_old(ticker, track, ctx, tfs, None, set(), BASE_CFG, "short", btc_trend)
+
+
+# 1H RSI: 실전 70 초과 차단 / 이전 A 80 · B 76 이하 통과
+tfs = long_tfs()
+tfs["1h"]["rsi"] = 75.0
+sh = shadow_long(tfs=tfs, track="A")
+check("그림자 롱: 1H RSI 75(트랙 A) → reason rsi_1h_70_80",
+      sh and sh["reason"] == "rsi_1h_70_80" and sh["side"] == "LONG" and sh["track"] == "A" and sh["symbol"] == "SHL" and sh["price"] == 116.0,
+      str(sh))
+check("그림자 출력 dict: 키·JSON 직렬화 형식",
+      sh is not None and set(sh.keys()) == SHADOW_KEYS and _json.loads(_json.dumps(sh))["reason"] == "rsi_1h_70_80", str(sh))
+tfs = long_tfs(volr=1.4)
+tfs["1h"]["rsi"] = 75.0
+sh = shadow_long(tfs=tfs, track="B")
+check("그림자 롱: 1H RSI 75(트랙 B, 이전 76 이하) → reason rsi_1h_70_80", sh and sh["reason"] == "rsi_1h_70_80" and sh["track"] == "B", str(sh))
+tfs = long_tfs(volr=1.4)
+tfs["1h"]["rsi"] = 76.5
+sh = shadow_long(tfs=tfs, track="B")
+check("그림자 롱: 1H RSI 76.5(트랙 B, 이전 76 초과) → 그림자 아님(None)", sh is None, str(sh))
+
+# 4H RSI: 실전 72 초과 / 이전 A 82 · B 78 이하
+tfs = long_tfs()
+tfs["4h"]["rsi"] = 80.0
+sh = shadow_long(tfs=tfs, track="A")
+check("그림자 롱: 4H RSI 80(트랙 A, 이전 82 이하) → reason rsi_4h_72_82", sh and sh["reason"] == "rsi_4h_72_82", str(sh))
+tfs = long_tfs(volr=1.4)
+tfs["4h"]["rsi"] = 80.0
+sh = shadow_long(tfs=tfs, track="B")
+check("그림자 롱: 4H RSI 80(트랙 B, 이전 78 초과) → 그림자 아님(None)", sh is None, str(sh))
+tfs = long_tfs(volr=1.4)
+tfs["4h"]["rsi"] = 77.5
+sh = shadow_long(tfs=tfs, track="B")
+check("그림자 롱: 4H RSI 77.5(트랙 B, 이전 78 이하) → reason rsi_4h_72_82", sh and sh["reason"] == "rsi_4h_72_82", str(sh))
+
+# 1H EMA20 이격: 실전 A 5% · B 6% / 이전 A 7% · B 9%
+tfs = long_tfs()
+tfs["1h"]["close"] = round(tfs["1h"]["ema20"] * 1.06, 4)
+sh = shadow_long(tfs=tfs, track="A")
+check("그림자 롱: 1H EMA20 이격 +6%(트랙 A, 이전 7% 이하) → reason ema_dist", sh and sh["reason"] == "ema_dist", str(sh))
+tfs = long_tfs()
+tfs["1h"]["close"] = round(tfs["1h"]["ema20"] * 1.08, 4)
+sh = shadow_long(tfs=tfs, track="A")
+check("그림자 롱: 1H EMA20 이격 +8%(트랙 A, 이전 7% 초과) → 그림자 아님(None)", sh is None, str(sh))
+tfs = long_tfs(volr=1.4)
+tfs["1h"]["close"] = round(tfs["1h"]["ema20"] * 1.08, 4)
+sh = shadow_long(tfs=tfs, track="B")
+check("그림자 롱: 1H EMA20 이격 +8%(트랙 B, 이전 9% 이하) → reason ema_dist", sh and sh["reason"] == "ema_dist", str(sh))
+
+# 실전에서 이미 alert인 후보는 그림자 대상 아님
+sh = shadow_long()
+check("그림자 롱: 실전에서 이미 통과(alert)한 후보는 None", sh is None, str(sh))
+
+# 다른 필터(#5 외)에서도 탈락하면 이전 기준으로도 통과 못 하므로 None
+tfs = long_tfs()
+tfs["1h"]["rsi"] = 75.0
+sh = shadow_long(tfs=tfs, ctx=make_ctx(mark=116.0, chg24=5.0, funding_daily_pct=0.20, funding_apr_pct=73.0))
+check("그림자 롱: 이전 기준으로도 펀딩비 과열로 탈락하면 None", sh is None, str(sh))
+
+# 숏: BTC 혼조/중립에서 실전 차단 · 이전 기준(block_short=strong)은 허용
+sh = shadow_short(btc_trend=h2)
+check("그림자 숏: BTC 혼조/중립 → reason short_mixed · btc_label 혼조/중립",
+      sh and sh["reason"] == "short_mixed" and sh["side"] == "SHORT" and sh["btc_label"] == "혼조/중립" and sh["track"] == "B",
+      str(sh))
+sh = shadow_short(btc_trend=btc_strong)
+check("그림자 숏: BTC 강세 정배열이면 이전 기준도 차단 → None", sh is None, str(sh))
+sh = shadow_short(btc_trend=btc_weak)
+check("그림자 숏: BTC 약세면 실전에서 이미 통과(alert) → None", sh is None, str(sh))
+
+# 유동성 $1M~$3M: 실전 제외 · 이전 기준 $1M 하한 통과
+sh_ctx_vol = make_ctx(mark=116.0, chg24=5.0, vol24=2_000_000.0)
+sh_live = eval_long(ctx=sh_ctx_vol)
+check("그림자 유동성: $2M 롱은 실전에서 excluded", sh_live["status"] == "excluded", sh_live.get("reject"))
+sh = bot.evaluate_shadow_old("SHL", "A", sh_ctx_vol, long_tfs(), None, set(), BASE_CFG, "long", None, live_res=sh_live)
+check("그림자 유동성: $2M 롱 → reason vol_1m_3m", sh and sh["reason"] == "vol_1m_3m" and sh["side"] == "LONG", str(sh))
+sh_ctx_vol_s = make_ctx(mark=80.0, chg24=-5.5, funding_daily_pct=-0.02, funding_apr_pct=-7.3, vol24=1_500_000.0)
+sh_live_s = eval_short(ctx=sh_ctx_vol_s)
+sh = bot.evaluate_shadow_old("SHS", "B", sh_ctx_vol_s, short_tfs(), None, set(), BASE_CFG, "short", btc_weak, live_res=sh_live_s)
+check("그림자 유동성: $1.5M 숏(BTC 약세) → reason vol_1m_3m", sh and sh["reason"] == "vol_1m_3m" and sh["side"] == "SHORT", str(sh))
+sh_ctx_thin = make_ctx(mark=116.0, chg24=5.0, vol24=900_000.0)
+sh_live_t = eval_long(ctx=sh_ctx_thin)
+sh = bot.evaluate_shadow_old("SHL", "A", sh_ctx_thin, long_tfs(), None, set(), BASE_CFG, "long", None, live_res=sh_live_t)
+check("그림자 유동성: $900K(이전 $1M 하한 미만) → None", sh is None, str(sh))
+
+# evaluate_candidate의 vol_min_usd override는 그림자 전용(기본은 실전 $3M 그대로)
+r_old_floor = bot.evaluate_candidate("SHL", "A", sh_ctx_vol, long_tfs(), None, set(), BASE_CFG, direction="long", btc_trend=None, vol_min_usd=bot.SHADOW_OLD_VOL_MIN_USD)
+check("그림자 전용 override: vol_min_usd $1M이면 $2M 롱 통과(초기 단타·고위험)",
+      r_old_floor["status"] == "alert" and r_old_floor["tier"] == "high_risk", f"{r_old_floor['status']} {r_old_floor.get('reject')}")
+
+# 후보 선정: 이전 $1M 하한에서는 $1M~$3M도 후보에 포함
+sh_ctxs = {
+    "S_VOL_LONG": make_ctx(name="S_VOL_LONG", mark=1.0, chg24=6.0, vol24=1_500_000.0),
+    "S_VOL_SHORT": make_ctx(name="S_VOL_SHORT", mark=1.0, chg24=-6.0, vol24=1_500_000.0),
+    "S_UNDER_1M": make_ctx(name="S_UNDER_1M", mark=1.0, chg24=6.0, vol24=900_000.0),
+}
+sh_lc_live, _ = bot.select_candidates(sh_ctxs, [], {}, 50, set())
+sh_lc_old, _ = bot.select_candidates(sh_ctxs, [], {}, 50, set(), min_vol_usd=bot.SHADOW_OLD_VOL_MIN_USD)
+sh_sc_live, _ = bot.select_short_candidates(sh_ctxs, [], {}, 50, set())
+sh_sc_old, _ = bot.select_short_candidates(sh_ctxs, [], {}, 50, set(), min_vol_usd=bot.SHADOW_OLD_VOL_MIN_USD)
+check("그림자 후보 선정: 실전 롱 후보에서 $1.5M 제외", "S_VOL_LONG" not in sh_lc_live and "S_UNDER_1M" not in sh_lc_live, str(sh_lc_live))
+check("그림자 후보 선정: 이전 $1M 하한 롱 후보에는 $1.5M 포함 · $1M 미만 제외", "S_VOL_LONG" in sh_lc_old and "S_UNDER_1M" not in sh_lc_old, str(sh_lc_old))
+check("그림자 후보 선정: 이전 $1M 하한 숏 후보에는 $1.5M 포함 · 실전에는 제외", "S_VOL_SHORT" in sh_sc_old and "S_VOL_SHORT" not in sh_sc_live, f"{sh_sc_old} / {sh_sc_live}")
+
+# run_scan 소스: [SHADOW_OLD] JSON 한 줄 출력 · 실전 알림 대상(alerts)과 분리
+check("그림자 로그 출력: run_scan이 [SHADOW_OLD] + JSON을 stdout에 출력",
+      'print("[SHADOW_OLD] " + json.dumps(payload, ensure_ascii=False), flush=True)' in src)
+check("그림자 분리: evaluate_shadow_old 결과는 shadow_old_hits에만 쌓고 alerts에는 넣지 않는다",
+      "shadow_old_hits.append(payload)" in src and "alerts.append(payload)" not in src)
+
 print()
 if failures:
     print(f"❌ 실패 {len(failures)}건: " + ", ".join(failures))
