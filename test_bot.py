@@ -8,6 +8,8 @@
 - 단기 과열·과매도·음수 펀딩비 컷: 롱 15m RSI > 72, 숏 15m·1H RSI < 38, 숏 일간 펀딩비 <= -0.05%
 - 저유동성 휩쏘 컷: Hyperliquid 선물 24h 거래대금 $3M 미만 롱·숏 모두 제외 + 유동성 3단계 유지
 - 텔레그램 메시지 포맷·로그 감지 패턴([텔레그램 전송 완료], [🟢 롱], [🔴 숏]) 보존
+- 상관노출 지표: BTC·ETH 1H 수익률 피어슨 r(최대 72봉·공통 24봉 미만/분산 0이면 None)·실현 베타(β)·BTC ±5% 예상 변동 표시
+- 동일 방향 노출 경고: 최근 24시간 같은 방향 3종목 초과 시 `⚠️ 동일 방향 노출 주의 (최근 24h N종)` 1줄(차단 없음)
 
 실행: python test_bot.py
 """
@@ -618,6 +620,191 @@ check("그림자 로그 출력: run_scan이 [SHADOW_OLD] + JSON을 stdout에 출
       'print("[SHADOW_OLD] " + json.dumps(payload, ensure_ascii=False), flush=True)' in src)
 check("그림자 분리: evaluate_shadow_old 결과는 shadow_old_hits에만 쌓고 alerts에는 넣지 않는다",
       "shadow_old_hits.append(payload)" in src and "alerts.append(payload)" not in src)
+
+# ============================================================
+# 6) 상관노출 지표 (BTC·ETH 1H 상관계수 · 실현 베타 · 동일 방향 노출 경고)
+# ============================================================
+import datetime as _dt
+
+
+def _mk_1h_candles(closes, t0=1_700_000_000_000, step=3_600_000, t_shift=0):
+    return [
+        {"t": t0 + i * step - step + 1 + t_shift, "T": t0 + i * step + t_shift,
+         "o": c, "h": c, "l": c, "c": c, "v": 1.0}
+        for i, c in enumerate(closes)
+    ]
+
+
+def _closes_from_returns(rets, start=100.0):
+    out = [start]
+    for r in rets:
+        out.append(out[-1] * (1.0 + r))
+    return out
+
+
+# 설정 상수
+check("상관 상수: 최대 72봉 · 최소 24봉 · 노출 경고 3종 초과 · 24h",
+      (bot.CORR_WINDOW_BARS, bot.CORR_MIN_BARS, bot.EXPOSURE_WARN_OVER, bot.EXPOSURE_WINDOW_HOURS) == (72, 24, 3, 24),
+      str((bot.CORR_WINDOW_BARS, bot.CORR_MIN_BARS, bot.EXPOSURE_WARN_OVER, bot.EXPOSURE_WINDOW_HOURS)))
+
+# 피어슨 r · 베타 기본 성질
+check("피어슨 r: 완전 양의 상관 = 1.0", abs(bot.pearson_corr([1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0]) - 1.0) < 1e-12)
+check("피어슨 r: 완전 음의 상관 = -1.0", abs(bot.pearson_corr([1.0, 2.0, 3.0, 4.0], [-2.0, -4.0, -6.0, -8.0]) + 1.0) < 1e-12)
+check("피어슨 r: 분산 0이면 None", bot.pearson_corr([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]) is None and bot.pearson_corr([1.0, 2.0, 3.0], [5.0, 5.0, 5.0]) is None)
+check("실현 베타: cov/var(BTC) — 코인 수익률이 BTC의 2배면 β=2.0", abs(bot.realized_beta([2.0, 4.0, 6.0, 8.0], [1.0, 2.0, 3.0, 4.0]) - 2.0) < 1e-12)
+check("실현 베타: BTC 분산 0이면 None", bot.realized_beta([1.0, 2.0, 3.0], [5.0, 5.0, 5.0]) is None)
+
+# 합성 1H 캔들: 코인 = BTC 수익률 ×2(양의 완전 상관·β=2), ETH = -BTC 수익률(음의 완전 상관)
+_btc_rets = [((i * 37) % 11 - 5) / 100.0 for i in range(40)]
+_btc_c = _mk_1h_candles(_closes_from_returns(_btc_rets, 100.0))
+_coin_c = _mk_1h_candles(_closes_from_returns([2.0 * r for r in _btc_rets], 50.0))
+_eth_c = _mk_1h_candles(_closes_from_returns([-r for r in _btc_rets], 200.0))
+
+_arc, _arb = bot.aligned_1h_returns(_coin_c, _btc_c)
+check("수익률 정렬: 1H 확정 캔들 마감시각(T) 기준 최근 최대 72개 수익률",
+      len(_arc) == 40 and len(_arb) == 40 and abs(_arc[0] - 2.0 * _btc_rets[0]) < 1e-12,
+      f"{len(_arc)} {_arc[:2]}")
+
+_cb = bot.compute_corr_beta("COIN", _coin_c, _btc_c, _eth_c)
+check("compute_corr_beta: BTC r=1.0 · ETH r=-1.0 · β=2.0",
+      _cb["btc_corr_1h"] is not None and abs(_cb["btc_corr_1h"] - 1.0) < 1e-9
+      and _cb["eth_corr_1h"] is not None and abs(_cb["eth_corr_1h"] + 1.0) < 1e-9
+      and _cb["btc_beta_1h"] is not None and abs(_cb["btc_beta_1h"] - 2.0) < 1e-9, str(_cb))
+
+# BTC 자기 자신은 r=1.0 · β=1.0 고정, ETH 상관은 계산
+_cb_btc = bot.compute_corr_beta("BTC", _btc_c, _btc_c, _eth_c)
+check("compute_corr_beta: BTC 자기 자신 r=1.0 · β=1.0 · ETH r=-1.0",
+      _cb_btc["btc_corr_1h"] == 1.0 and _cb_btc["btc_beta_1h"] == 1.0
+      and _cb_btc["eth_corr_1h"] is not None and abs(_cb_btc["eth_corr_1h"] + 1.0) < 1e-9, str(_cb_btc))
+# ETH 자기 자신은 r=1.0 고정, BTC 상관·베타는 계산
+_cb_eth = bot.compute_corr_beta("ETH", _eth_c, _btc_c, _eth_c)
+check("compute_corr_beta: ETH 자기 자신 r=1.0 · BTC r=-1.0 · β=-1.0",
+      _cb_eth["eth_corr_1h"] == 1.0 and _cb_eth["btc_corr_1h"] is not None and abs(_cb_eth["btc_corr_1h"] + 1.0) < 1e-9
+      and _cb_eth["btc_beta_1h"] is not None and abs(_cb_eth["btc_beta_1h"] + 1.0) < 1e-9, str(_cb_eth))
+
+# 공통 길이 24봉 경계: 24개 수익률(25개 종가)은 계산, 23개(24개 종가)는 None
+_c25 = _mk_1h_candles(_closes_from_returns(_btc_rets[:24], 50.0))
+_c24 = _mk_1h_candles(_closes_from_returns(_btc_rets[:23], 50.0))
+_b25 = _mk_1h_candles(_closes_from_returns(_btc_rets[:24], 100.0))
+_b24 = _mk_1h_candles(_closes_from_returns(_btc_rets[:23], 100.0))
+_cb25 = bot.compute_corr_beta("COIN", _c25, _b25, _b25)
+_cb24 = bot.compute_corr_beta("COIN", _c24, _b24, _b24)
+check("공통 24수익률 경계: 24개면 계산", _cb25["btc_corr_1h"] is not None and _cb25["btc_beta_1h"] is not None, str(_cb25))
+check("공통 24수익률 미만: 23개면 None", _cb24["btc_corr_1h"] is None and _cb24["eth_corr_1h"] is None and _cb24["btc_beta_1h"] is None, str(_cb24))
+
+# 분산 0 처리
+_flat = _mk_1h_candles([100.0] * 30)
+_cb_flat_bench = bot.compute_corr_beta("COIN", _coin_c, _flat, _flat)
+check("BTC 분산 0: 상관·베타 모두 None", _cb_flat_bench["btc_corr_1h"] is None and _cb_flat_bench["btc_beta_1h"] is None, str(_cb_flat_bench))
+_cb_flat_coin = bot.compute_corr_beta("COIN", _mk_1h_candles([50.0] * 30), _btc_c, _eth_c)
+check("코인 분산 0: 상관은 None · 베타는 0.0", _cb_flat_coin["btc_corr_1h"] is None and _cb_flat_coin["btc_beta_1h"] == 0.0, str(_cb_flat_coin))
+
+# 최대 72봉 윈도우: 앞 27개는 역상관, 뒤 72개는 완전 양상관 → 최근 72개만 써서 r=1.0
+_w_rets = [((i * 37) % 11 - 5) / 100.0 for i in range(99)]
+_w_coin_rets = [-2.0 * r for r in _w_rets[:27]] + [2.0 * r for r in _w_rets[27:]]
+_w_btc = _mk_1h_candles(_closes_from_returns(_w_rets, 100.0))
+_w_coin = _mk_1h_candles(_closes_from_returns(_w_coin_rets, 50.0))
+_wr, _wb = bot.aligned_1h_returns(_w_coin, _w_btc)
+_wcb = bot.compute_corr_beta("COIN", _w_coin, _w_btc, _w_btc)
+check("최대 72봉 윈도우: 수익률 72개만 사용", len(_wr) == 72, str(len(_wr)))
+check("최대 72봉 윈도우: 최근 72봉 완전 양상관이면 r=1.0", _wcb["btc_corr_1h"] is not None and abs(_wcb["btc_corr_1h"] - 1.0) < 1e-9, str(_wcb))
+check("최대 72봉 윈도우: 전체(99개)로 계산하면 r<0.5 (윈도우 적용 확인)",
+      bot.pearson_corr(_w_coin_rets, _w_rets) is not None and bot.pearson_corr(_w_coin_rets, _w_rets) < 0.5,
+      str(bot.pearson_corr(_w_coin_rets, _w_rets)))
+
+# 마감시각(T)이 다른 캔들은 맞추지 않음
+_shifted = _mk_1h_candles(_closes_from_returns(_btc_rets, 50.0), t_shift=500)
+_sr, _sb = bot.aligned_1h_returns(_shifted, _btc_c)
+check("정렬: 마감시각(T)이 겹치지 않으면 수익률 쌍 없음", _sr == [] and _sb == [], f"{len(_sr)}")
+_extra = _coin_c + _mk_1h_candles(_closes_from_returns(_btc_rets, 50.0), t0=1_800_000_000_000)
+_er, _eb = bot.aligned_1h_returns(_extra, _btc_c)
+check("정렬: 겹치지 않는 추가 캔들은 무시하고 공통 마감시각만 사용", len(_er) == 40, str(len(_er)))
+
+# 상관 강도 라벨 · 한 줄 표시
+check("상관 강도 라벨: 강동조/동조/중립/역상관/강역상관/데이터 부족",
+      bot.corr_strength_label(0.82) == "강동조" and bot.corr_strength_label(0.4) == "동조"
+      and bot.corr_strength_label(0.0) == "중립" and bot.corr_strength_label(-0.4) == "역상관"
+      and bot.corr_strength_label(-0.8) == "강역상관" and bot.corr_strength_label(None) == "데이터 부족")
+
+_lbl_long = bot.format_corr_beta_line(0.82, 0.76, 1.35, "long")
+check("상관 한 줄(롱): 예시 문구 정확 일치",
+      _lbl_long == "BTC r=0.82 (강동조) | ETH r=0.76 | β=1.35 (BTC -5% 시 약 -6.8%)", _lbl_long)
+_lbl_short = bot.format_corr_beta_line(0.55, 0.30, 1.20, "short")
+check("상관 한 줄(숏): BTC +5% 시 예상 역행 +X%",
+      _lbl_short == "BTC r=0.55 (동조) | ETH r=0.30 | β=1.20 (BTC +5% 시 약 +6.0%)", _lbl_short)
+_lbl_b0 = bot.format_corr_beta_line(0.10, 0.05, -0.25, "long")
+check("상관 한 줄(β<=0 롱): 독립/역행 안내 · 음수/양수 혼동 없음",
+      "β=-0.25" in _lbl_b0 and "독립/역행" in _lbl_b0 and "약 -" not in _lbl_b0, _lbl_b0)
+_lbl_b0s = bot.format_corr_beta_line(0.10, 0.05, 0.0, "short")
+check("상관 한 줄(β<=0 숏): 독립/역행 안내 · BTC +5% 방향 표시",
+      "β=0.00" in _lbl_b0s and "독립/역행" in _lbl_b0s and "BTC +5%" in _lbl_b0s and "약 +" not in _lbl_b0s, _lbl_b0s)
+_lbl_none = bot.format_corr_beta_line(None, None, None, "long")
+check("상관 한 줄: 값 없으면 '-'·데이터 부족",
+      "BTC r=- (데이터 부족)" in _lbl_none and "ETH r=-" in _lbl_none and "β=- (데이터 부족)" in _lbl_none, _lbl_none)
+
+# 동일 방향 노출도 집계 (기존 state.json last_notified_coins 구조)
+_now = 1_800_000_000.0
+_iso_2h_ago = _dt.datetime.fromtimestamp(_now - 7200, tz=_dt.timezone(_dt.timedelta(hours=9))).isoformat(timespec="seconds")
+_exp_state = {"last_notified_coins": {
+    "LONG:AAA": {"ticker": "AAA", "direction": "long", "epoch": _now - 3600},
+    "LONG:BBB": {"ticker": "BBB", "direction": "long", "epoch": _now - 5 * 3600},
+    "LONG:CCC": {"ticker": "CCC", "direction": "long", "epoch": _now - 25 * 3600},   # 24h 밖
+    "SHORT:DDD": {"ticker": "DDD", "direction": "short", "epoch": _now - 600},
+    "EEE": {"notified_at": _iso_2h_ago},   # 레거시 티커 단독 키(방향 없음) = 롱 · epoch 없이 notified_at만
+}}
+check("노출 집계: 최근 24h 롱 3종(24h 밖 제외·레거시 키 롱 포함)",
+      bot.count_same_direction_24h(_exp_state, "long", _now) == 3, str(bot.count_same_direction_24h(_exp_state, "long", _now)))
+check("노출 집계: 최근 24h 숏 1종", bot.count_same_direction_24h(_exp_state, "short", _now) == 1)
+check("노출 집계: 이번 배치 발송 예정 종목 포함 · 중복 티커는 1종",
+      bot.count_same_direction_24h(_exp_state, "long", _now, ["BBB", "FFF"]) == 4
+      and bot.count_same_direction_24h(_exp_state, "long", _now, ["AAA"]) == 3)
+check("노출 집계: state 비어 있으면 배치 종목 수만큼",
+      bot.count_same_direction_24h({}, "long", _now, ["A", "B", "C", "D"]) == 4)
+check("노출 경고 문구: 3종은 없음 · 4종부터 경고",
+      bot.exposure_warning_text(3) is None and bot.exposure_warning_text(2) is None
+      and bot.exposure_warning_text(4) == "⚠️ 동일 방향 노출 주의 (최근 24h 4종)"
+      and bot.exposure_warning_text(None) is None)
+
+# 텔레그램 메시지·AI 프롬프트 반영
+corr_alert = finish_alert(eval_long())
+corr_alert.update({"btc_corr_1h": 0.82, "eth_corr_1h": 0.76, "btc_beta_1h": 1.35})
+msg_corr = bot.build_alert_message(corr_alert, "BTC $94,000.00 (-3.00%)")
+check("메시지: 🔗 상관노출 한 줄 포함",
+      "🔗 상관노출: BTC r=0.82 (강동조) | ETH r=0.76 | β=1.35 (BTC -5% 시 약 -6.8%)" in msg_corr,
+      [ln for ln in msg_corr.splitlines() if "상관" in ln])
+msg_corr4 = bot.build_alert_message(corr_alert, "BTC $94,000.00 (-3.00%)", same_dir_24h=4)
+check("메시지: 동일 방향 3종목 초과 시 경고 1줄",
+      "⚠️ 동일 방향 노출 주의 (최근 24h 4종)" in msg_corr4)
+msg_corr3 = bot.build_alert_message(corr_alert, "BTC $94,000.00 (-3.00%)", same_dir_24h=3)
+check("메시지: 동일 방향 3종목 이하이면 경고 없음", "동일 방향 노출 주의" not in msg_corr3)
+check("메시지: 상관 필드 없는 기존 알림은 상관 줄 없음(하위 호환)", "상관노출" not in msg_long and "동일 방향 노출" not in msg_long)
+prompt_corr = bot.build_ai_prompt(corr_alert)
+check("AI 프롬프트: 상관노출 한 줄 포함",
+      "상관노출: BTC r=0.82 (강동조) | ETH r=0.76 | β=1.35 (BTC -5% 시 약 -6.8%)" in prompt_corr)
+
+# 숏 알림 메시지: 방향에 맞춘 β 표시
+short_corr = finish_alert(eval_short())
+short_corr.update({"btc_corr_1h": 0.55, "eth_corr_1h": None, "btc_beta_1h": 1.20})
+msg_short_corr = bot.build_alert_message(short_corr, "BTC $94,000.00 (-3.00%)", same_dir_24h=5)
+check("숏 메시지: BTC +5% 시 약 +X% 표시 · 노출 경고 병기",
+      "β=1.20 (BTC +5% 시 약 +6.0%)" in msg_short_corr and "⚠️ 동일 방향 노출 주의 (최근 24h 5종)" in msg_short_corr)
+
+# 경고는 경고만 — 필터/판정/차단에 쓰지 않음
+import inspect as _inspect
+_eval_src = _inspect.getsource(bot.evaluate_candidate) + _inspect.getsource(bot.evaluate_shadow_old)
+check("노출 경고는 차단 없음: evaluate_candidate·evaluate_shadow_old에 노출 집계 미사용",
+      "count_same_direction_24h" not in _eval_src and "exposure_warning" not in _eval_src and "compute_corr_beta" not in _eval_src)
+check("노출 경고: 경고가 붙어도 alert 상태·차단 사유 변화 없음",
+      bot.evaluate_candidate("TESTLONG", "A", make_ctx(mark=116.0, chg24=5.0), long_tfs(), None, set(), BASE_CFG, direction="long")["status"] == "alert")
+
+# run_scan 배선 확인 (소스)
+check("run_scan: BTC·ETH 벤치마크 캔들 보장", 'for bench in ("BTC", "ETH"):' in src)
+check("run_scan: 알림 후보에 compute_corr_beta 적용(캔들 재사용)", "res.update(compute_corr_beta(" in src and "btc_1h_candles = (candles.get(\"BTC\") or {}).get(\"1h\") or []" in src and "eth_1h_candles = (candles.get(\"ETH\") or {}).get(\"1h\") or []" in src)
+check("run_scan: 동일 방향 24h 노출 집계 · 메시지에 same_dir_24h 전달",
+      'count_same_direction_24h(state, "long", now_epoch, pending_long)' in src
+      and 'count_same_direction_24h(state, "short", now_epoch, pending_short)' in src
+      and "same_dir_24h=same_dir_24h," in src)
+check("run_scan: 상관노출 로그 출력(실작동 검증용)", 'f"[상관노출] {a[\'tag\']} {a[\'ticker\']}: "' in src)
 
 print()
 if failures:

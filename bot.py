@@ -1785,9 +1785,199 @@ def compute_short_levels(alert, tfs):
 
 
 # ============================================================
+# 상관노출 지표 (BTC·ETH 1H 상관계수 · 실현 베타 · 동일 방향 노출도)
+#   - Hyperliquid에서 이미 수집한 1H 확정 종가 캔들만 재사용 (추가 API 호출 없음 · BTC/ETH 캔들만 보장)
+#   - 경고는 텔레그램 메시지 1줄만 추가 — 판정/필터/중복방지/알림 차단에는 쓰지 않는다
+# ============================================================
+CORR_WINDOW_BARS = 72     # 최근 최대 72개 1H 수익률로 상관계수·베타 계산
+CORR_MIN_BARS = 24        # 공통 1H 수익률 24개 미만이면 계산하지 않음(None)
+EXPOSURE_WINDOW_HOURS = 24
+EXPOSURE_WARN_OVER = 3    # 같은 방향 3종목 초과(4종목 이상)일 때 경고
+
+
+def _closes_by_close_ts(candles):
+    """1H 확정 캔들 리스트 → {마감시각(T): 종가} 매핑 (두 종목의 같은 시각 봉끼리 맞추기 위함)."""
+    out = {}
+    for c in (candles or []):
+        try:
+            ts = c.get("T")
+            cl = safe_float(c.get("c"))
+            if ts is None or cl is None or cl <= 0:
+                continue
+            out[int(ts)] = cl
+        except Exception:
+            continue
+    return out
+
+
+def _simple_returns(closes):
+    """단순 수익률 (c[i] / c[i-1] - 1)."""
+    rets = []
+    for i in range(1, len(closes)):
+        prev = closes[i - 1]
+        if not prev:
+            continue
+        rets.append(closes[i] / prev - 1.0)
+    return rets
+
+
+def aligned_1h_returns(coin_candles, bench_candles, max_bars=CORR_WINDOW_BARS):
+    """두 1H 확정 캔들에서 마감시각(T)이 겹치는 최근 max_bars개 수익률(최대 max_bars+1개 종가) 쌍을 반환한다."""
+    a = _closes_by_close_ts(coin_candles)
+    b = _closes_by_close_ts(bench_candles)
+    if not a or not b:
+        return [], []
+    common = sorted(set(a.keys()) & set(b.keys()))
+    if len(common) < 2:
+        return [], []
+    common = common[-(max_bars + 1):]
+    return _simple_returns([a[t] for t in common]), _simple_returns([b[t] for t in common])
+
+
+def pearson_corr(xs, ys):
+    """피어슨 상관계수 r. 표본 2개 미만이거나 어느 한쪽 분산이 0이면 None."""
+    n = min(len(xs or []), len(ys or []))
+    if n < 2:
+        return None
+    xs = xs[-n:]
+    ys = ys[-n:]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    if vx <= 0 or vy <= 0:
+        return None
+    r = cov / math.sqrt(vx * vy)
+    return max(-1.0, min(1.0, r))
+
+
+def realized_beta(xs, ys):
+    """실현 베타 = cov(코인, BTC) / var(BTC). 표본 2개 미만이거나 BTC 분산이 0이면 None."""
+    n = min(len(xs or []), len(ys or []))
+    if n < 2:
+        return None
+    xs = xs[-n:]
+    ys = ys[-n:]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    var_y = sum((y - my) ** 2 for y in ys) / n
+    if var_y <= 0:
+        return None
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / n
+    return cov / var_y
+
+
+def compute_corr_beta(ticker, coin_1h_candles, btc_1h_candles, eth_1h_candles):
+    """종목 1H 수익률 기준 BTC·ETH 상관계수(r)와 BTC 실현 베타를 계산한다.
+    BTC 자기 자신은 r=1.0 · β=1.0, ETH 자기 자신은 r=1.0으로 고정한다.
+    반환: {"btc_corr_1h", "eth_corr_1h", "btc_beta_1h"} (계산 불가 항목은 None)."""
+    tk = str(ticker or "").upper()
+    out = {"btc_corr_1h": None, "eth_corr_1h": None, "btc_beta_1h": None}
+    if tk == "BTC":
+        out["btc_corr_1h"] = 1.0
+        out["btc_beta_1h"] = 1.0
+    else:
+        rx, rb = aligned_1h_returns(coin_1h_candles, btc_1h_candles)
+        if len(rx) >= CORR_MIN_BARS:
+            out["btc_corr_1h"] = pearson_corr(rx, rb)
+            out["btc_beta_1h"] = realized_beta(rx, rb)
+    if tk == "ETH":
+        out["eth_corr_1h"] = 1.0
+    else:
+        rx, re_ = aligned_1h_returns(coin_1h_candles, eth_1h_candles)
+        if len(rx) >= CORR_MIN_BARS:
+            out["eth_corr_1h"] = pearson_corr(rx, re_)
+    return out
+
+
+def corr_strength_label(r):
+    """상관계수 r → 한글 강도 라벨."""
+    if r is None:
+        return "데이터 부족"
+    if r >= 0.7:
+        return "강동조"
+    if r >= 0.4:
+        return "동조"
+    if r <= -0.7:
+        return "강역상관"
+    if r <= -0.4:
+        return "역상관"
+    return "중립"
+
+
+def format_corr_beta_line(btc_corr, eth_corr, beta, direction="long"):
+    """텔레그램·AI 프롬프트용 상관노출 한 줄 표시.
+    예) BTC r=0.82 (강동조) | ETH r=0.76 | β=1.35 (BTC -5% 시 약 -6.8%)
+    롱은 BTC -5% 시 예상 하락률, 숏은 BTC +5% 시 예상 역행 상승률로 방향에 맞춰 표시한다."""
+    if btc_corr is None:
+        btc_txt = "BTC r=- (데이터 부족)"
+    else:
+        btc_txt = f"BTC r={btc_corr:.2f} ({corr_strength_label(btc_corr)})"
+    eth_txt = "ETH r=-" if eth_corr is None else f"ETH r={eth_corr:.2f}"
+    is_short = str(direction).lower() == "short"
+    if beta is None:
+        beta_txt = "β=- (데이터 부족)"
+    elif beta <= 0:
+        if is_short:
+            beta_txt = f"β={beta:.2f} (BTC +5% 시 독립/역행 — 역행 위험 낮음)"
+        else:
+            beta_txt = f"β={beta:.2f} (BTC -5% 시 독립/역행 — 동반 하락 위험 낮음)"
+    elif is_short:
+        beta_txt = f"β={beta:.2f} (BTC +5% 시 약 +{5.0 * beta:.1f}%)"
+    else:
+        beta_txt = f"β={beta:.2f} (BTC -5% 시 약 -{5.0 * beta:.1f}%)"
+    return f"{btc_txt} | {eth_txt} | {beta_txt}"
+
+
+def exposure_warning_text(same_dir_24h):
+    """같은 방향 최근 24시간 시그널 종목 수가 3종목을 초과하면 경고 1줄, 아니면 None."""
+    try:
+        n = int(same_dir_24h)
+    except (TypeError, ValueError):
+        return None
+    if n > EXPOSURE_WARN_OVER:
+        return f"⚠️ 동일 방향 노출 주의 (최근 24h {n}종)"
+    return None
+
+
+def count_same_direction_24h(state, direction, now_epoch, pending_tickers=None):
+    """최근 24시간 내 같은 방향으로 발송된(또는 이번 배치에서 발송 예정인) 시그널 종목 수.
+    중복 종목은 1종으로 세고, 기존 state.json의 last_notified_coins(키: LONG:티커 / SHORT:티커,
+    레거시 티커 단독 키는 롱)를 읽기 전용으로 집계한다 — 신규 시그널 차단에는 쓰지 않는다."""
+    want_short = str(direction).lower() == "short"
+    horizon = safe_float(now_epoch, 0.0) - EXPOSURE_WINDOW_HOURS * 3600.0
+    tickers = set()
+    ln = (state or {}).get("last_notified_coins") or {}
+    for key, rec in ln.items():
+        rec = rec or {}
+        key_s = str(key)
+        d = rec.get("direction")
+        if d is None:
+            d = "short" if key_s.startswith("SHORT:") else "long"
+        if (str(d).lower() == "short") != want_short:
+            continue
+        ep = safe_float(rec.get("epoch"))
+        if ep is None and rec.get("notified_at"):
+            try:
+                ep = datetime.datetime.fromisoformat(str(rec["notified_at"])).timestamp()
+            except Exception:
+                ep = None
+        if ep is None or ep < horizon:
+            continue
+        tk = rec.get("ticker") or (key_s.split(":", 1)[1] if ":" in key_s else key_s)
+        if tk:
+            tickers.add(str(tk).upper())
+    for tk in (pending_tickers or []):
+        if tk:
+            tickers.add(str(tk).upper())
+    return len(tickers)
+
+
+# ============================================================
 # 메시지 조립
 # ============================================================
-def build_alert_message(alert, market_summary, ai_text=None, ai_source=None, now_dt=None):
+def build_alert_message(alert, market_summary, ai_text=None, ai_source=None, now_dt=None, same_dir_24h=None):
     now_dt = now_dt or datetime.datetime.now(KST)
     t = alert["ticker"]
     ctx = alert["ctx"]
@@ -1819,6 +2009,16 @@ def build_alert_message(alert, market_summary, ai_text=None, ai_source=None, now
     )
     if alert.get("tier") == "high_risk":
         lines.append("⚠️ [초기 단타·고위험] 소액·짧은 익절 전용 구간")
+    if any(k in alert for k in ("btc_corr_1h", "eth_corr_1h", "btc_beta_1h")):
+        lines.append(
+            "🔗 상관노출: " + format_corr_beta_line(
+                alert.get("btc_corr_1h"), alert.get("eth_corr_1h"), alert.get("btc_beta_1h"),
+                alert.get("direction", "long"),
+            )
+        )
+    exp_warn = exposure_warning_text(same_dir_24h)
+    if exp_warn:
+        lines.append(exp_warn)
     lines.append("")
     lines.append(f"{chart_icon} 진입 타점 근거 (확정 종가 기준)")
     for s in alert["signals"]:
@@ -1916,6 +2116,13 @@ def build_ai_prompt(alert):
         lines.append(
             f"- {TF_LABEL[key]}: 종가 ${fmt_price(tf['close'])}, EMA20 ${fmt_price(tf['ema20'])} / EMA50 {e50} ({ema}), "
             f"RSI {rsi_s}, 거래량 {tf['volr']:.2f}배, 20Hx ${fmt_price(tf['hi20x'])}, 20Lx ${fmt_price(tf['lo20x'])}, 볼린저 {bb_s}"
+        )
+    if any(k in alert for k in ("btc_corr_1h", "eth_corr_1h", "btc_beta_1h")):
+        lines.append(
+            "상관노출: " + format_corr_beta_line(
+                alert.get("btc_corr_1h"), alert.get("eth_corr_1h"), alert.get("btc_beta_1h"),
+                alert.get("direction", "long"),
+            )
         )
     lines.append("포착 신호: " + " | ".join(alert["signals"]))
     if is_short:
@@ -2240,8 +2447,10 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     all_candidates = list(dict.fromkeys(long_candidates + short_candidates))
     shadow_extra = list(dict.fromkeys(shadow_extra_long + shadow_extra_short))
     fetch_tickers = list(dict.fromkeys(all_candidates + shadow_extra))
-    if "BTC" in ctxs and "BTC" not in fetch_tickers:
-        fetch_tickers.append("BTC")
+    # 대장 BTC 추세 판정 + 상관노출 지표(BTC·ETH 1H 수익률)용 벤치마크 캔들 보장
+    for bench in ("BTC", "ETH"):
+        if bench in ctxs and bench not in fetch_tickers:
+            fetch_tickers.append(bench)
     t0 = time.time()
     candles = fetch_all_candles(fetch_tickers, now_ms)
     log(f"확정 마감 캔들 수집 완료 ({len(fetch_tickers)}종 · {time.time() - t0:.1f}s)")
@@ -2260,6 +2469,9 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
 
     btc_trend = evaluate_btc_trend(_tfs_for("BTC")) if "BTC" in candles else None
     log(f"[대장 BTC 추세 필터] {btc_trend_summary(btc_trend)}")
+    # 상관노출 지표용 벤치마크 1H 확정 캔들 (이미 수집된 캔들 재사용 — 추가 호출 없음)
+    btc_1h_candles = (candles.get("BTC") or {}).get("1h") or []
+    eth_1h_candles = (candles.get("ETH") or {}).get("1h") or []
 
     def _evaluate(ticker, direction):
         track = "A" if ticker in cfg["major_symbols"] else "B"
@@ -2271,6 +2483,15 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         )
         res["oi_chg_text"] = compute_oi_change(state.get("oi_history", {}).get(ticker) or [], ctxs[ticker]["oi_usd"], now_epoch)
         if res["status"] == "alert":
+            # 상관노출: BTC·ETH 1H 수익률 피어슨 r · BTC 실현 베타 (1H 확정 캔들 재사용)
+            try:
+                res.update(compute_corr_beta(
+                    ticker, (candles.get(ticker) or {}).get("1h") or [],
+                    btc_1h_candles, eth_1h_candles,
+                ))
+            except Exception as e:
+                res.update({"btc_corr_1h": None, "eth_corr_1h": None, "btc_beta_1h": None})
+                log(f"[상관노출] {ticker} 계산 실패(계속 진행): {e}")
             extra_names = []
             if spot and spot.get("name"):
                 extra_names.append(spot["name"])
@@ -2326,6 +2547,14 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     long_alerts = [a for a in alerts if a.get("direction") != "short"]
     short_alerts = [a for a in alerts if a.get("direction") == "short"]
     market_summary = build_market_summary(ctxs, market_stats, trending, btc_trend=btc_trend)
+    for a in alerts:
+        log(
+            f"[상관노출] {a['tag']} {a['ticker']}: "
+            + format_corr_beta_line(
+                a.get("btc_corr_1h"), a.get("eth_corr_1h"), a.get("btc_beta_1h"),
+                a.get("direction", "long"),
+            )
+        )
 
     # 7) 2시간 중복 방지 (LONG:SYMBOL / SHORT:SYMBOL — 롱·숏 상호 간섭 없음)
     cooldown_sec = cfg["notify_cooldown_minutes"] * 60
@@ -2351,13 +2580,27 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         else:
             to_notify.append(a)
 
+    # 7-1) 동일 방향 노출도 (최근 24h 같은 방향 시그널 종목 수 · 경고 전용 — 신규 시그널 차단 없음)
+    pending_long = [a["ticker"] for a in to_notify if a.get("direction", "long") != "short"]
+    pending_short = [a["ticker"] for a in to_notify if a.get("direction") == "short"]
+    exposure_long_24h = count_same_direction_24h(state, "long", now_epoch, pending_long)
+    exposure_short_24h = count_same_direction_24h(state, "short", now_epoch, pending_short)
+    log(
+        f"[동일 방향 노출] 최근 24h 롱 {exposure_long_24h}종 / 숏 {exposure_short_24h}종 "
+        f"(같은 방향 {EXPOSURE_WARN_OVER}종 초과 시 텔레그램 경고 1줄)"
+    )
+
     # 8) 메시지 조립 + 전송
     notified_records = {}
     for a in to_notify:
         ai_text, ai_source = (None, None)
         if cfg["GEMINI_API_KEY"] or cfg["OPENAI_API_KEY"]:
             ai_text, ai_source = generate_ai_briefing(a, cfg)
-        msg = build_alert_message(a, market_summary, ai_text=ai_text, ai_source=ai_source, now_dt=now_dt)
+        same_dir_24h = exposure_short_24h if a.get("direction") == "short" else exposure_long_24h
+        msg = build_alert_message(
+            a, market_summary, ai_text=ai_text, ai_source=ai_source, now_dt=now_dt,
+            same_dir_24h=same_dir_24h,
+        )
         record = {
             "ticker": a["ticker"],
             "direction": a.get("direction", "long"),
@@ -2415,6 +2658,8 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         "notified": len(notified_records),
         "bars_cut": bars_cut,
         "btc_trend": (btc_trend or {}).get("label"),
+        "exposure_long_24h": exposure_long_24h,
+        "exposure_short_24h": exposure_short_24h,
     }
     if dry_run:
         log("[DRY-RUN] state.json 저장 생략")
