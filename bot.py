@@ -787,6 +787,7 @@ def analyze_tf(candles):
 
     e20 = ema_series(closes, 20)
     e50 = ema_series(closes, 50) if n >= 50 else None
+    e200 = ema_series(closes, 200) if n >= 200 else None
     rsi_s = rsi_series(closes, 14)
     macd_res = macd_series(closes) if n >= 26 else None
     bb = bollinger(closes, 20, 2.0) if n >= 20 else None
@@ -836,6 +837,7 @@ def analyze_tf(candles):
         "prev_close": prev_close,
         "ema20": e20[-1],
         "ema50": e50[-1] if e50 else None,
+        "ema200": e200[-1] if e200 else None,  # HTF EMA200 동조 필터용 (200봉 미만이면 None)
         "rsi": rsi_s[-1] if rsi_s else None,
         "macd_hist": macd_res[2][-1] if macd_res else None,
         "macd_hist_prev": macd_res[2][-2] if (macd_res and len(macd_res[2]) >= 2) else None,
@@ -1251,6 +1253,12 @@ def evaluate_candidate(ticker, track, ctx, tfs, spot, trending_syms, cfg, direct
     if direction == "short":
         return _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms, cfg)
 
+    # ---- HTF EMA200 동조 필터 (롱: 1H 확정 종가가 EMA200 아래면 역추세 차단 · ema200 없으면 미적용) ----
+    ema200_1h = t1.get("ema200")
+    if ema200_1h is not None and t1["close"] < ema200_1h:
+        res["reject"] = "1H EMA200 아래 역추세"
+        return res
+
     # ---- 공통 필터 ----
     # 1) 펀딩비 과열 (일간 환산)
     fund_daily = ctx["funding_daily_pct"]
@@ -1453,6 +1461,12 @@ def _evaluate_short_candidate(res, ticker, track, ctx, tfs, spot, trending_syms,
     res["market_type_short"] = "Perps"
     if ctx.get("delisted"):
         res["reject"] = "상장폐지 종목 — 숏 대상 제외"
+        return res
+
+    # ---- HTF EMA200 동조 필터 (숏: 1H 확정 종가가 EMA200 위면 역추세 차단 · ema200 없으면 미적용) ----
+    ema200_1h = t1.get("ema200")
+    if ema200_1h is not None and t1["close"] > ema200_1h:
+        res["reject"] = "1H EMA200 위 역추세"
         return res
 
     # ---- 숏 스퀴즈·과매도 안전 필터 (롱보다 엄격) ----
@@ -1718,6 +1732,20 @@ def tf_line(label, tf):
     if tf.get("macd_hist") is not None:
         bits.append(f"MACD hist {tf['macd_hist']:+.4g}")
     return f"• {label}: " + " · ".join(bits)
+
+
+def format_htf_ema200_line(t1):
+    """텔레그램·AI 프롬프트용 HTF EMA200 동조 한 줄. 1H ema200·종가가 없으면 None(하위 호환)."""
+    if not t1:
+        return None
+    ema200 = t1.get("ema200")
+    close = t1.get("close")
+    if ema200 is None or close is None:
+        return None
+    above = close >= ema200
+    rel = "위" if above else "아래"
+    cmp = "≥" if above else "<"
+    return f"HTF 동조 (1H EMA200 {rel}) — 종가 ${fmt_price(close)} {cmp} EMA200 ${fmt_price(ema200)}"
 
 
 def compute_short_levels(alert, tfs):
@@ -2041,6 +2069,9 @@ def build_alert_message(alert, market_summary, ai_text=None, ai_source=None, now
     lines.append("🧭 멀티 타임프레임")
     for key in TF_KEYS:
         lines.append(tf_line(TF_LABEL[key], m.get(key)))
+    htf_ema_line = format_htf_ema200_line(m.get("1h"))
+    if htf_ema_line:
+        lines.append("• " + htf_ema_line)
     if is_short:
         lx_bits = []
         for key in TF_KEYS:
@@ -2117,6 +2148,9 @@ def build_ai_prompt(alert):
             f"- {TF_LABEL[key]}: 종가 ${fmt_price(tf['close'])}, EMA20 ${fmt_price(tf['ema20'])} / EMA50 {e50} ({ema}), "
             f"RSI {rsi_s}, 거래량 {tf['volr']:.2f}배, 20Hx ${fmt_price(tf['hi20x'])}, 20Lx ${fmt_price(tf['lo20x'])}, 볼린저 {bb_s}"
         )
+    htf_ema_line = format_htf_ema200_line(m.get("1h"))
+    if htf_ema_line:
+        lines.append(htf_ema_line)
     if any(k in alert for k in ("btc_corr_1h", "eth_corr_1h", "btc_beta_1h")):
         lines.append(
             "상관노출: " + format_corr_beta_line(
@@ -2542,6 +2576,19 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         1 for r in rejects
         if (r.get("reject") or "").startswith("신규 상장·캔들 부족")
     )
+    # HTF EMA200 동조 필터 제외 건수 (롱: 1H EMA200 아래 · 숏: 1H EMA200 위 역추세)
+    ema200_cut = sum(
+        1 for r in rejects
+        if "1H EMA200" in (r.get("reject") or "") and "역추세" in (r.get("reject") or "")
+    )
+    ema200_cut_long = sum(
+        1 for r in rejects
+        if (r.get("reject") or "") == "1H EMA200 아래 역추세"
+    )
+    ema200_cut_short = sum(
+        1 for r in rejects
+        if (r.get("reject") or "") == "1H EMA200 위 역추세"
+    )
 
     alerts.sort(key=lambda a: -a["score"])
     long_alerts = [a for a in alerts if a.get("direction") != "short"]
@@ -2657,6 +2704,9 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
         "short_alerts": len(short_alerts),
         "notified": len(notified_records),
         "bars_cut": bars_cut,
+        "ema200_cut": ema200_cut,
+        "ema200_cut_long": ema200_cut_long,
+        "ema200_cut_short": ema200_cut_short,
         "btc_trend": (btc_trend or {}).get("label"),
         "exposure_long_24h": exposure_long_24h,
         "exposure_short_24h": exposure_short_24h,
@@ -2670,10 +2720,14 @@ def run_scan(dry_run=False, verbose=False, cfg=None):
     log(
         f"스캔 완료 — BTC 추세 {(btc_trend or {}).get('label', '데이터 부족')} · 롱 후보 {len(long_candidates)}종 · 숏 후보 {len(short_candidates)}종 · "
         f"진입 타점 롱 {len(long_alerts)}종 / 숏 {len(short_alerts)}종 · "
-        f"알림 {'예정 ' if dry_run else ''}{len(notified_records)}종"
+        f"알림 {'예정 ' if dry_run else ''}{len(notified_records)}종 · 1H EMA200 역추세 제외 {ema200_cut}건"
     )
     if bars_cut:
         log(f"캔들 {cfg.get('min_bars_ema', 100)}봉 미만 EMA 판정 제외: {bars_cut}건 (1H·4H 확정 마감봉 부족)")
+    log(
+        f"1H EMA200 동조 필터 제외: {ema200_cut}건 "
+        f"(롱 EMA200 아래 {ema200_cut_long}건 / 숏 EMA200 위 {ema200_cut_short}건)"
+    )
     if reject_counter:
         top = reject_counter.most_common(6)
         log("제외 사유 상위: " + " | ".join(f"{k} {v}종" for k, v in top))

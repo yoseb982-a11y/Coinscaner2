@@ -10,6 +10,7 @@
 - 텔레그램 메시지 포맷·로그 감지 패턴([텔레그램 전송 완료], [🟢 롱], [🔴 숏]) 보존
 - 상관노출 지표: BTC·ETH 1H 수익률 피어슨 r(최대 72봉·공통 24봉 미만/분산 0이면 None)·실현 베타(β)·BTC ±5% 예상 변동 표시
 - 동일 방향 노출 경고: 최근 24시간 같은 방향 3종목 초과 시 `⚠️ 동일 방향 노출 주의 (최근 24h N종)` 1줄(차단 없음)
+- HTF EMA200 동조 필터: 1H 확정 종가 < EMA200 롱 차단 / > EMA200 숏 차단 · ema200=None(200봉 미만)·구형 dict 하위 호환
 
 실행: python test_bot.py
 """
@@ -805,6 +806,119 @@ check("run_scan: 동일 방향 24h 노출 집계 · 메시지에 same_dir_24h �
       and 'count_same_direction_24h(state, "short", now_epoch, pending_short)' in src
       and "same_dir_24h=same_dir_24h," in src)
 check("run_scan: 상관노출 로그 출력(실작동 검증용)", 'f"[상관노출] {a[\'tag\']} {a[\'ticker\']}: "' in src)
+
+# ============================================================
+# 7) HTF EMA200 동조 필터 (1H 확정 종가 vs EMA200 · 추가 API 호출 없음)
+# ============================================================
+# analyze_tf: 200봉 이상이면 ema200 계산, 미만이면 None
+_s200 = _synth_candles(200)
+_tf200 = bot.analyze_tf(_s200)
+_exp_ema200 = bot.ema_series([c["c"] for c in _s200], 200)[-1]
+check("analyze_tf: 200봉이면 ema200 = EMA(200) 마지막 값",
+      _tf200 is not None and _tf200.get("ema200") is not None and abs(_tf200["ema200"] - _exp_ema200) < 1e-9,
+      str(_tf200 and _tf200.get("ema200")))
+check("analyze_tf: 199봉이면 ema200 = None",
+      bot.analyze_tf(_synth_candles(199)).get("ema200") is None)
+check("analyze_tf: 120봉이면 ema200 = None (ema50은 계산)",
+      tf120.get("ema200") is None and tf120.get("ema50") is not None)
+_tf260 = bot.analyze_tf(_synth_candles(260))
+check("analyze_tf: 260봉이면 ema200·bars·ema50 모두 존재",
+      _tf260.get("ema200") is not None and _tf260.get("bars") == 260 and _tf260.get("ema50") is not None)
+
+# 롱: 1H 종가 < EMA200 이면 차단 / ≥ 이면 통과
+_tfs = long_tfs()
+_tfs["1h"]["ema200"] = 120.0   # close 116 < 120
+_r = eval_long(tfs=_tfs)
+check("EMA200 롱: 1H 종가 < EMA200이면 차단 '1H EMA200 아래 역추세'",
+      _r["status"] != "alert" and _r.get("reject") == "1H EMA200 아래 역추세", str(_r.get("reject")))
+_rb = eval_long(tfs=_tfs, track="B")
+check("EMA200 롱: 트랙 B도 1H 종가 < EMA200이면 차단",
+      _rb["status"] != "alert" and _rb.get("reject") == "1H EMA200 아래 역추세", str(_rb.get("reject")))
+_tfs = long_tfs()
+_tfs["1h"]["ema200"] = 110.0   # close 116 > 110
+_r = eval_long(tfs=_tfs)
+check("EMA200 롱: 1H 종가 > EMA200이면 통과", _r["status"] == "alert", str(_r.get("reject")))
+_tfs = long_tfs()
+_tfs["1h"]["ema200"] = 116.0   # close == EMA200 경계
+_r = eval_long(tfs=_tfs)
+check("EMA200 롱: 1H 종가 == EMA200 경계는 통과", _r["status"] == "alert", str(_r.get("reject")))
+_tfs = long_tfs()
+_tfs["1h"]["ema200"] = None
+_r = eval_long(tfs=_tfs)
+check("EMA200 롱: ema200=None(200봉 미만)은 차단하지 않음", _r["status"] == "alert", str(_r.get("reject")))
+check("EMA200 롱: ema200 키 없는 구형 dict도 통과(하위 호환)",
+      "ema200" not in long_tfs()["1h"] and eval_long()["status"] == "alert")
+
+# 숏: 1H 종가 > EMA200 이면 차단 / ≤ 이면 통과
+_tfs = short_tfs()
+_tfs["1h"]["ema200"] = 70.0    # close 80 > 70
+_r = eval_short(tfs=_tfs)
+check("EMA200 숏: 1H 종가 > EMA200이면 차단 '1H EMA200 위 역추세'",
+      _r["status"] != "alert" and _r.get("reject") == "1H EMA200 위 역추세", str(_r.get("reject")))
+_ra = eval_short(tfs=_tfs, track="A")
+check("EMA200 숏: 트랙 A도 1H 종가 > EMA200이면 차단",
+      _ra["status"] != "alert" and _ra.get("reject") == "1H EMA200 위 역추세", str(_ra.get("reject")))
+_tfs = short_tfs()
+_tfs["1h"]["ema200"] = 90.0    # close 80 < 90
+_r = eval_short(tfs=_tfs)
+check("EMA200 숏: 1H 종가 < EMA200이면 통과", _r["status"] == "alert", str(_r.get("reject")))
+_tfs = short_tfs()
+_tfs["1h"]["ema200"] = 80.0    # close == EMA200 경계
+_r = eval_short(tfs=_tfs)
+check("EMA200 숏: 1H 종가 == EMA200 경계는 통과", _r["status"] == "alert", str(_r.get("reject")))
+_tfs = short_tfs()
+_tfs["1h"]["ema200"] = None
+_r = eval_short(tfs=_tfs)
+check("EMA200 숏: ema200=None(200봉 미만)은 차단하지 않음", _r["status"] == "alert", str(_r.get("reject")))
+check("EMA200 숏: ema200 키 없는 구형 dict도 통과(하위 호환)",
+      "ema200" not in short_tfs()["1h"] and eval_short()["status"] == "alert")
+
+# 1H EMA200 미존재(200봉 미만) 고정 줄 없음 · 존재하면 위/아래 표기
+check("HTF EMA200 줄: ema200 없으면 None", bot.format_htf_ema200_line(long_tfs()["1h"]) is None
+      and bot.format_htf_ema200_line(None) is None)
+check("HTF EMA200 줄: 종가 ≥ EMA200이면 '위'",
+      bot.format_htf_ema200_line({**long_tfs()["1h"], "ema200": 110.0}).startswith("HTF 동조 (1H EMA200 위)"))
+check("HTF EMA200 줄: 종가 < EMA200이면 '아래'",
+      bot.format_htf_ema200_line({**short_tfs()["1h"], "ema200": 90.0}).startswith("HTF 동조 (1H EMA200 아래)"))
+
+# 텔레그램 메시지 · AI 프롬프트 반영
+_tfs = long_tfs()
+_tfs["1h"]["ema200"] = 110.0
+_ema_alert = finish_alert(eval_long(tfs=_tfs))
+_msg = bot.build_alert_message(_ema_alert, "BTC $94,000.00 (-3.00%)")
+check("메시지: HTF 동조 (1H EMA200 위) 줄 포함",
+      "HTF 동조 (1H EMA200 위)" in _msg and "EMA200 $110" in _msg,
+      [ln for ln in _msg.splitlines() if "EMA200" in ln])
+_prompt = bot.build_ai_prompt(_ema_alert)
+check("AI 프롬프트: HTF 동조 (1H EMA200 위) 줄 포함", "HTF 동조 (1H EMA200 위)" in _prompt)
+_ts = short_tfs()
+_ts["1h"]["ema200"] = 90.0
+_ema_short_alert = finish_alert(eval_short(tfs=_ts))
+_msg_s = bot.build_alert_message(_ema_short_alert, "BTC $94,000.00 (-3.00%)")
+check("숏 메시지: HTF 동조 (1H EMA200 아래) 줄 포함", "HTF 동조 (1H EMA200 아래)" in _msg_s,
+      [ln for ln in _msg_s.splitlines() if "EMA200" in ln])
+check("메시지: ema200 없는 기존 알림에는 HTF 동조 줄 없음(하위 호환)", "HTF 동조" not in msg_long)
+check("AI 프롬프트: ema200 없는 기존 알림에는 HTF 동조 줄 없음(하위 호환)",
+      "HTF 동조" not in bot.build_ai_prompt(long_a))
+
+# A/B 그림자(#3·#5)와 분리: EMA200 차단 사유는 그림자 재판정 대상이 아니다
+_tfs = long_tfs()
+_tfs["1h"]["ema200"] = 120.0
+_live_ema = eval_long(tfs=_tfs)
+_sh_ema = bot.evaluate_shadow_old("TESTSHADOWEMA", "A", make_ctx(mark=116.0, chg24=5.0), _tfs, None, set(),
+                                  BASE_CFG, "long", None, live_res=_live_ema)
+check("EMA200 차단은 그림자(#3·#5) 통과로 잡히지 않음", _live_ema.get("reject") == "1H EMA200 아래 역추세" and _sh_ema is None, str(_sh_ema))
+
+# run_scan 제외 건수 집계·요약 로그 배선
+check("run_scan: 1H EMA200 역추세 제외 건수(ema200_cut) 집계",
+      'ema200_cut = sum(' in src and 'if "1H EMA200" in (r.get("reject") or "") and "역추세" in (r.get("reject") or "")' in src)
+check("run_scan: EMA200 집계 요약 로그 상시 출력",
+      'f"1H EMA200 동조 필터 제외: {ema200_cut}건 "' in src
+      and '1H EMA200 역추세 제외 {ema200_cut}건' in src)
+check("run_scan: state 요약에 ema200_cut·롱/숏 건수 저장",
+      '"ema200_cut": ema200_cut,' in src and '"ema200_cut_long": ema200_cut_long,' in src and '"ema200_cut_short": ema200_cut_short,' in src)
+check("run_scan: 제외 사유 카운트(reject_counter)에 EMA200 사유가 그대로 누적",
+      'reject_counter[reason] += 1' in src and 'reason = res.get("reject") or "기타"' in src)
 
 print()
 if failures:
